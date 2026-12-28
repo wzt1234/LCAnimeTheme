@@ -22,6 +22,7 @@ xcrun -sdk iphoneos clang \
   -framework PhotosUI \
   -framework ImageIO \
   -framework UniformTypeIdentifiers \
+    -framework CoreGraphics \
   "${SRC_DIR}/LCATHostBridge.m" \
   "${SRC_DIR}/LCATWallpaperCanvasView.m" \
   "${SRC_DIR}/LCATThemeSheetController.m" \

@@ -105,7 +105,7 @@ static NSString *LCATSafeString(id val) {
         // LC 3.8.18+ renamed/removed these markers; fall through to bundle check
     }
     // Never run in LiveProcess multitask extension
-    if (LCATSendBool(defaultsClass, @"isLiveProcess", YES)) return NO;
+    if (LCATSendBool(defaultsClass, @"isLiveProcess", NO)) return NO;
     // Never run in any Guest application
     if (LCATSendId(defaultsClass, @"lcGuestAppId") != nil) return NO;
     if (LCATSendId(defaultsClass, @"guestAppInfo") != nil) return NO;

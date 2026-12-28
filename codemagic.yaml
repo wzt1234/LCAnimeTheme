@@ -9,4 +9,4 @@ workflows:
       - name: Build dylib
         script: bash scripts/build.sh
     artifacts:
-      - build/LCAnimeTheme.dylib
+            - dist/LCAnimeTheme.dylib

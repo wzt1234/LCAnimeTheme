@@ -210,7 +210,7 @@ static void LCATSyncVisibleControlTints(UIView *view, UIColor *primary) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"主题美化";
-    if ([NSUserDefaults.standardUserDefaults boolForKey:@"LCUltimateBuiltInHostManaged"]) {
+    if (([LCATHostBridge hasBuiltInThemeHostBridge] && [NSUserDefaults.standardUserDefaults boolForKey:@"LCUltimateBuiltInHostManaged"])) {
         self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"切回原版"
                                                                                  style:UIBarButtonItemStylePlain
                                                                                 target:self
@@ -419,7 +419,7 @@ static void LCATSyncVisibleControlTints(UIView *view, UIColor *primary) {
         return c;
     }
     if (sec == 2) {
-        BOOL hostManaged = [NSUserDefaults.standardUserDefaults boolForKey:@"LCUltimateBuiltInHostManaged"];
+        BOOL hostManaged = ([LCATHostBridge hasBuiltInThemeHostBridge] && [NSUserDefaults.standardUserDefaults boolForKey:@"LCUltimateBuiltInHostManaged"]);
         if (row == 0) return [self valueCellTitle:(hostManaged ? @"应用展示布局模式（8 种）" : @"应用展示布局模式（9 种）") detail:[LCATSettingsStore nameForLayoutMode:s.layoutMode] colorDot:nil];
         if (row == 1) return [self valueCellTitle:@"横屏显示策略" detail:[LCATSettingsStore nameForLandscapePolicy:s.landscapePolicy] colorDot:nil];
         if (row == 2) return [self valueCellTitle:@"横屏独立布局（选“独立”生效）" detail:[LCATSettingsStore nameForLayoutMode:s.landscapeLayoutMode] colorDot:nil];
@@ -689,7 +689,7 @@ static void LCATSyncVisibleControlTints(UIView *view, UIColor *primary) {
         }
     } else if (sec == 2) {
         if (row == 0) {
-            BOOL hostManaged = [NSUserDefaults.standardUserDefaults boolForKey:@"LCUltimateBuiltInHostManaged"];
+            BOOL hostManaged = ([LCATHostBridge hasBuiltInThemeHostBridge] && [NSUserDefaults.standardUserDefaults boolForKey:@"LCUltimateBuiltInHostManaged"]);
             NSInteger startIdx = hostManaged ? 1 : 0;
             NSMutableArray *names = [NSMutableArray array];
             for (NSInteger i = startIdx; i <= LCATLayoutModeFeaturedGrid; i++) {

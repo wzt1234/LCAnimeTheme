@@ -1,5 +1,6 @@
 #import "LCATPageBeautifier.h"
 #import "LCATCommon.h"
+#import "LCATHostBridge.h"
 #import "LCATThemeModel.h"
 #import "LCATGlassAndDecor.h"
 #import "LCATBackgroundEngine.h"
@@ -223,7 +224,7 @@ static const NSInteger kLCATSecondaryBackdropTag = 0x4C434154;
 
 - (BOOL)isHostThemeEnabledNow {
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-    BOOL hostManaged = [ud boolForKey:@"LCUltimateBuiltInHostManaged"];
+    BOOL hostManaged = [LCATHostBridge hasBuiltInThemeHostBridge] && [ud boolForKey:@"LCUltimateBuiltInHostManaged"];
     if (hostManaged &&
         [ud objectForKey:@"LCUltimateBuiltInAnimeThemeEnabled"] != nil &&
         ![ud boolForKey:@"LCUltimateBuiltInAnimeThemeEnabled"]) {

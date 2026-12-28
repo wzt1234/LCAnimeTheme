@@ -14,6 +14,9 @@
 #import "LCATThemePackManager.h"
 
 static BOOL LCATIsBuiltInHostManaged(void) {
+    if (![LCATHostBridge hasBuiltInThemeHostBridge]) {
+        return NO;
+    }
     return [NSUserDefaults.standardUserDefaults boolForKey:@"LCUltimateBuiltInHostManaged"];
 }
 
@@ -78,33 +81,68 @@ static void LCATStopPreCommitObserverIfNeeded(void) {
     }
 }
 
-static UIViewController *LCATFindMyAppsHostController(UIViewController *vc) {
+static BOOL LCATIsNonAppsTabTitle(NSString *title) {
+    if (title.length == 0) return NO;
+    NSString *lower = title.lowercaseString;
+    return ([lower isEqualToString:@"settings"] ||
+            [lower isEqualToString:@"tweaks"] ||
+            [lower isEqualToString:@"sources"] ||
+            [lower isEqualToString:@"certificates"] ||
+            [title isEqualToString:@"设置"] ||
+            [title isEqualToString:@"設定"] ||
+            [title isEqualToString:@"插件"] ||
+            [title isEqualToString:@"软件源"] ||
+            [title isEqualToString:@"軟體源"]);
+}
+
+static UIViewController *LCATFindMyAppsHostControllerInternal(UIViewController *vc, BOOL insideFirstTab) {
     if (!vc || !vc.isViewLoaded || !vc.view.window || vc.view.hidden) return nil;
     if ([vc isKindOfClass:LCATLauncherViewController.class]) return nil;
     if ([vc isKindOfClass:UITabBarController.class]) {
-        return LCATFindMyAppsHostController(((UITabBarController *)vc).selectedViewController);
+        UITabBarController *tbc = (UITabBarController *)vc;
+        BOOL isFirst = (tbc.selectedIndex == 0 ||
+                        tbc.viewControllers.count <= 1 ||
+                        (tbc.viewControllers.count > 0 && tbc.selectedViewController == tbc.viewControllers.firstObject));
+        return LCATFindMyAppsHostControllerInternal(tbc.selectedViewController, isFirst);
     }
     if ([vc isKindOfClass:UINavigationController.class]) {
         UINavigationController *nav = (UINavigationController *)vc;
         UIViewController *top = nav.topViewController;
         if (!top || nav.viewControllers.count != 1) return nil;
         NSString *clsName = NSStringFromClass(top.class);
-        if (![clsName containsString:@"HostingController"] && ![clsName containsString:@"LCAppListViewController"]) return nil;
+        if (![clsName containsString:@"HostingController"] &&
+            ![clsName containsString:@"LCAppListViewController"] &&
+            ![clsName containsString:@"AppList"]) {
+            return nil;
+        }
         NSString *title = top.navigationItem.title ?: nav.navigationBar.topItem.title;
+        if (LCATIsNonAppsTabTitle(title)) return nil;
+        if (insideFirstTab) return top;
+
         NSString *expectedTitle = [LCATHostBridge localizedMyAppsTitle];
+        NSString *lower = title.lowercaseString ?: @"";
         BOOL titleOK = (title.length == 0 ||
                         [title isEqualToString:expectedTitle] ||
-                        [title isEqualToString:@"App"] ||
-                        [title isEqualToString:@"Apps"] ||
-                        [title isEqualToString:@"My Apps"] ||
-                        [title isEqualToString:@"我的应用"]);
+                        [lower isEqualToString:@"app"] ||
+                        [lower isEqualToString:@"apps"] ||
+                        [lower isEqualToString:@"my apps"] ||
+                        [lower hasPrefix:@"livecontainer"] ||
+                        [title isEqualToString:@"应用"] ||
+                        [title isEqualToString:@"我的应用"] ||
+                        [title isEqualToString:@"应用列表"] ||
+                        [title isEqualToString:@"應用程式"] ||
+                        [title isEqualToString:@"我的應用程式"]);
         return titleOK ? top : nil;
     }
     for (UIViewController *child in vc.childViewControllers) {
-        UIViewController *found = LCATFindMyAppsHostController(child);
+        UIViewController *found = LCATFindMyAppsHostControllerInternal(child, insideFirstTab);
         if (found) return found;
     }
     return nil;
+}
+
+static UIViewController *LCATFindMyAppsHostController(UIViewController *vc) {
+    return LCATFindMyAppsHostControllerInternal(vc, NO);
 }
 
 static UIViewController *LCATActiveLeafController(UIViewController *vc) {
@@ -122,6 +160,7 @@ static UIViewController *LCATActiveLeafController(UIViewController *vc) {
 }
 
 static void LCATDiscoveryTick(BOOL forceSync) {
+    if (![LCATHostBridge isLiveContainerHostUI]) return;
     if (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return;
 
     NSHashTable<LCATLauncherViewController *> *visibleLaunchers = [NSHashTable weakObjectsHashTable];
@@ -147,22 +186,27 @@ static void LCATDiscoveryTick(BOOL forceSync) {
             if (needsBeautifyRefresh) {
                 LCATLastObservedLeafVC = leaf;
                 LCATLastObservedBeautifyState = builtInEnabled;
-                // Beautify secondary pages (Sources, Tweaks, Settings & pushed detail views) only when VC or state changes
                 [[LCATPageBeautifier shared] refreshWindow:window skippingViewController:host];
             } else {
                 [[LCATPageBeautifier shared] syncBarsIfNeededInWindow:window];
             }
 
             if (builtInManaged) {
-                // LiveContainer Ultimate-ThemeMod natively embeds LCATLauncherViewController on Frame 0
-                // inside LCAppListView (zero vanilla flash). Never mount a duplicate overlay.
-                LCATLauncherViewController *nativeLauncher = builtInEnabled ? LCATFindExistingLauncher(window.rootViewController) : nil;
-                if (nativeLauncher && builtInEnabled) {
+                if (!builtInEnabled) {
+                    LCATStopPreCommitObserverIfNeeded();
+                    continue;
+                }
+                LCATLauncherViewController *nativeLauncher = LCATFindExistingLauncher(window.rootViewController);
+                if (nativeLauncher) {
                     [LCATActiveLaunchers addObject:nativeLauncher];
                     [visibleLaunchers addObject:nativeLauncher];
+                    LCATStopPreCommitObserverIfNeeded();
+                    continue;
                 }
-                LCATStopPreCommitObserverIfNeeded();
-                continue;
+                if ((CFAbsoluteTimeGetCurrent() - LCATBootTimestamp) < 1.5) {
+                    continue;
+                }
+                if (!host) host = LCATFindMyAppsHostController(window.rootViewController);
             }
 
             if (!host) continue;
@@ -192,7 +236,6 @@ static void LCATDiscoveryTick(BOOL forceSync) {
                 [launcher.view.bottomAnchor constraintEqualToAnchor:host.view.bottomAnchor]
             ]];
             [launcher didMoveToParentViewController:host];
-            // Synchronously flush Frame-0 layout BEFORE Core Animation commits the first frame to display!
             [host.view layoutIfNeeded];
             [launcher.view layoutIfNeeded];
 
@@ -207,7 +250,6 @@ static void LCATDiscoveryTick(BOOL forceSync) {
         }
     }
 
-    // Automatically suspend heavy particles / video / BGM whenever a LiveProcess multitask guest is open!
     if (multitaskGuestOnScreen && !LCATMultitaskSuspended) {
         LCATMultitaskSuspended = YES;
         LCATLog(@"Multitask guest detected; suspending theme effects & BGM for full game performance");
@@ -261,7 +303,6 @@ static void LCATScheduleSettleBurst(void) {
             if (LCATIsBuiltInHostManaged() && !LCATIsBuiltInThemeEnabled() && LCATActiveLaunchers.count == 0) {
                 return;
             }
-            // Transition to low-power 1.2s guard timer with coalescing tolerance; idle ticks skip heavy tree walks
             LCATSteadyTimer = [NSTimer scheduledTimerWithTimeInterval:1.2 repeats:YES block:^(NSTimer *idleTimer) {
                 LCATDiscoveryTick(NO);
             }];
@@ -272,8 +313,6 @@ static void LCATScheduleSettleBurst(void) {
 }
 
 static void LCATPrewarmColdLaunchMedia(void) {
-    // Runs concurrently right at dlopen time (BEFORE UIApplicationMain starts!) so wallpaper & mascot
-    // finish decoding while LiveContainerSwiftUIApp.init() scans installed apps — ready synchronously on Frame 0!
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             LCATSettingsStore *s = [LCATSettingsStore shared];
@@ -298,36 +337,36 @@ static void LCATPrewarmColdLaunchMedia(void) {
 __attribute__((constructor))
 static void LCAnimeThemeInitialize(void) {
     @autoreleasepool {
-        // CRITICAL HOST GUARD: Immediately exit with ZERO memory / timer / audio overhead inside any Guest game!
         if (![LCATHostBridge isLiveContainerHostUI]) {
             return;
         }
-        // Install lightweight weak tracker on LCAppInfo -initWithBundlePath: BEFORE LiveContainerSwiftUIMain()
-        // so JIT / TweakFolder / Script toggles update LiveContainer's live in-memory LCAppInfo immediately!
+        if (![LCATHostBridge hasBuiltInThemeHostBridge] &&
+            [NSUserDefaults.standardUserDefaults boolForKey:@"LCUltimateBuiltInHostManaged"]) {
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:@"LCUltimateBuiltInHostManaged"];
+        }
+
         [LCATHostBridge installLiveAppInfoTrackerIfAvailable];
         LCATBootTimestamp = CFAbsoluteTimeGetCurrent();
-        // Auto-install bundled default theme pack on first boot (if present in built-in edition)
         LCATAutoInstallBundledDefaultThemeIfNeeded();
-        // Synchronously initialize LCATSettingsStore before Frame 0 so SwiftUI mirrors exact theme color & style
+
         LCATSettingsStore *st = [LCATSettingsStore shared];
-        // Auto-heal stale NativeList layout persisted from older builds in host-managed mode
         if (LCATIsBuiltInHostManaged() && st.layoutMode == LCATLayoutModeNativeList) {
             st.layoutMode = LCATLayoutModeDesktopGrid;
             [st saveAndNotify];
         }
-        // Start decoding wallpaper & mascot immediately while LiveContainer is booting!
-        LCATPrewarmColdLaunchMedia();
 
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (![LCATHostBridge isLiveContainerHostUI]) {
+                return;
+            }
+
+            LCATPrewarmColdLaunchMedia();
             LCATActiveLaunchers = [NSHashTable weakObjectsHashTable];
             (void)[LCATSettingsStore shared];
 
             LCATLog(@"Host gate passed: %@ v%@ (%@) on LiveContainer %@; live LCAppInfo tracker ready",
                     LCATLoadedDylibName(), LCAT_VERSION, LCAT_BUILD_COMMIT, [LCATHostBridge detectedLiveContainerVersion]);
 
-            // Pre-commit CFRunLoopObserver (order 0 < CoreAnimation's 2000000 commit order):
-            // Intercepts the exact runloop turn SwiftUI creates LCAppListView and mounts LCAnimeTheme
-            // BEFORE Frame 0 is ever pushed to the GPU, then self-removes immediately!
             LCATPreCommitObserver = CFRunLoopObserverCreateWithHandler(
                 kCFAllocatorDefault,
                 kCFRunLoopBeforeWaiting,
@@ -347,7 +386,6 @@ static void LCAnimeThemeInitialize(void) {
             LCATScheduleSettleBurst();
 
             NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
-            // Synchronous Frame-0 window visibility hooks
             [nc addObserverForName:UIWindowDidBecomeVisibleNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
                 LCATDiscoveryTick(YES);
                 LCATScheduleSettleBurst();
@@ -366,7 +404,6 @@ static void LCAnimeThemeInitialize(void) {
                 }
             }];
             [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
-                // Stop timers & all animations, particles, video, gyro & BGM cleanly on background.
                 [LCATSteadyTimer invalidate];
                 LCATSteadyTimer = nil;
                 for (LCATLauncherViewController *vc in LCATActiveLaunchers) {

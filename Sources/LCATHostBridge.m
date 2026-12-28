@@ -98,7 +98,69 @@ static NSString *LCATSafeString(id val) {
 }
 
 + (BOOL)isLiveContainerHostUI {
-    return [NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.kdt.livecontainer"];
+    NSBundle *mainBundle = NSBundle.mainBundle;
+    NSString *bundlePath = mainBundle.bundlePath ?: @"";
+    NSString *lowerPath = bundlePath.lowercaseString;
+
+    // 1. Exclude App Extension / LiveProcess multitask processes
+    if ([lowerPath hasSuffix:@".appex"] || mainBundle.infoDictionary[@"NSExtension"] != nil) {
+        return NO;
+    }
+    NSString *execName = mainBundle.executablePath.lastPathComponent.lowercaseString ?: @"";
+    if ([execName isEqualToString:@"liveprocess"]) {
+        return NO;
+    }
+    if (LCATSendBool(NSClassFromString(@"LCSharedUtils"), @"isLiveProcess", NO)) {
+        return NO;
+    }
+
+    // 2. Exclude launched guest apps and built-in SideStore runtime
+    if ([lowerPath containsString:@"/documents/applications/"] ||
+        [lowerPath containsString:@"/livecontainer/applications/"] ||
+        [lowerPath containsString:@"/frameworks/sidestoreapp.framework"]) {
+        return NO;
+    }
+    id lcMainBundleObj = LCATSendId(NSUserDefaults.class, @"lcMainBundle");
+    if ([lcMainBundleObj isKindOfClass:NSBundle.class]) {
+        NSBundle *lcMain = (NSBundle *)lcMainBundleObj;
+        if (lcMain.bundlePath.length > 0 && bundlePath.length > 0 &&
+            ![LCATCanonicalPath(bundlePath) isEqualToString:LCATCanonicalPath(lcMain.bundlePath)]) {
+            return NO;
+        }
+    }
+
+    // 3. Recognize any re-signed / Live2 / Live3 / custom-bundled LiveContainer host
+    BOOL hasLCClasses = (NSClassFromString(@"LCAppInfo") != Nil ||
+                         NSClassFromString(@"LCSharedUtils") != Nil ||
+                         NSClassFromString(@"LCUtils") != Nil);
+    NSString *bid = mainBundle.bundleIdentifier.lowercaseString ?: @"";
+    BOOL hasLCBundleId = [bid containsString:@"livecontainer"];
+    BOOL hasLCScheme = NO;
+    NSArray *urlTypes = mainBundle.infoDictionary[@"CFBundleURLTypes"];
+    if ([urlTypes isKindOfClass:NSArray.class]) {
+        for (id item in urlTypes) {
+            if (![item isKindOfClass:NSDictionary.class]) continue;
+            NSArray *schemes = item[@"CFBundleURLSchemes"];
+            if (![schemes isKindOfClass:NSArray.class]) continue;
+            for (id s in schemes) {
+                if ([s isKindOfClass:NSString.class] && [((NSString *)s).lowercaseString hasPrefix:@"livecontainer"]) {
+                    hasLCScheme = YES;
+                    break;
+                }
+            }
+            if (hasLCScheme) break;
+        }
+    }
+
+    if (!hasLCClasses && !hasLCBundleId && !hasLCScheme) {
+        return NO;
+    }
+
+    if (!LCATCachedLCVersion) {
+        NSString *ver = LCATSafeString(mainBundle.infoDictionary[@"CFBundleShortVersionString"]);
+        if (ver.length > 0) LCATCachedLCVersion = ver;
+    }
+    return YES;
 }
 
 + (void)installLiveAppInfoTrackerIfAvailable {
@@ -184,11 +246,21 @@ static NSString *LCATSafeString(id val) {
     if (scheme.length > 0) return scheme;
     NSArray *urlTypes = NSBundle.mainBundle.infoDictionary[@"CFBundleURLTypes"];
     if ([urlTypes isKindOfClass:NSArray.class] && urlTypes.count > 0) {
-        NSDictionary *first = urlTypes.firstObject;
-        NSArray *schemes = [first isKindOfClass:NSDictionary.class] ? first[@"CFBundleURLSchemes"] : nil;
-        if ([schemes isKindOfClass:NSArray.class] && schemes.count > 0) {
-            return LCATSafeString(schemes.firstObject);
+        NSString *fallbackScheme = nil;
+        for (id item in urlTypes) {
+            if (![item isKindOfClass:NSDictionary.class]) continue;
+            NSArray *schemes = item[@"CFBundleURLSchemes"];
+            if (![schemes isKindOfClass:NSArray.class]) continue;
+            for (id s in schemes) {
+                NSString *str = LCATSafeString(s);
+                if (str.length == 0) continue;
+                if (!fallbackScheme) fallbackScheme = str;
+                if ([str.lowercaseString hasPrefix:@"livecontainer"]) {
+                    return str;
+                }
+            }
         }
+        return fallbackScheme;
     }
     return nil;
 }

@@ -1,1366 +1,365 @@
+//
+//  LCATHostBridge.m
+//  LCAnimeTheme Apple Frosted Glass Edition (v6)
+//
+
 #import "LCATHostBridge.h"
-#import "LCATCommon.h"
-#import <SafariServices/SafariServices.h>
-#import <objc/message.h>
-#import <objc/runtime.h>
+#import <ImageIO/ImageIO.h>
 
 @implementation LCATAppEntry
 @end
 
-@implementation LCATScanStats
-@end
+#pragma mark - Tactile Haptics
 
-static NSString *LCATCachedLCVersion = nil;
-static NSCache<NSString *, UIImage *> *LCATNativeIconCache = nil;
-static dispatch_queue_t LCATIconWorkQueue = nil;
-static NSLock *LCATAppInfoLock = nil;
-static NSHashTable<id> *LCATLiveAppInfos = nil;
-static NSMutableDictionary<NSString *, NSString *> *LCATSelectedContainerMap = nil;
-static const void *kLCATExportDelegateAssocKey = &kLCATExportDelegateAssocKey;
+void LCATTriggerLightHaptic(void) {
+    UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [gen prepare];
+    [gen impactOccurred];
+}
 
-@interface LCATStandaloneExportDelegate : NSObject <UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate>
-@property (nonatomic, strong) NSURL *tempDirectoryURL;
-@end
+void LCATTriggerMediumHaptic(void) {
+    UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [gen prepare];
+    [gen impactOccurred];
+}
 
-@implementation LCATStandaloneExportDelegate
-- (void)cleanup {
-    if (self.tempDirectoryURL) {
-        [NSFileManager.defaultManager removeItemAtURL:self.tempDirectoryURL error:nil];
-        self.tempDirectoryURL = nil;
+void LCATTriggerSelectionHaptic(void) {
+    UISelectionFeedbackGenerator *gen = [[UISelectionFeedbackGenerator alloc] init];
+    [gen prepare];
+    [gen selectionChanged];
+}
+
+#pragma mark - Apple Continuous Corner & Adaptive Glass Colors
+
+void LCATApplyContinuousCorner(CALayer *layer, CGFloat radius) {
+    layer.cornerRadius = radius;
+    if (@available(iOS 13.0, *)) {
+        layer.cornerCurve = kCACornerCurveContinuous;
     }
 }
-- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-    [self cleanup];
-}
-- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
-    [self cleanup];
-}
-- (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
-    [self cleanup];
-}
-@end
 
-typedef void * (*LCATRawInitIMP)(void *, SEL, __unsafe_unretained NSString *);
-static LCATRawInitIMP LCATOrigAppInfoInitIMP = NULL;
-
-// Raw void* trampoline preserves exact ARC +1 consumed/retained semantics of -initWithBundlePath:
-static void *LCATTrackedAppInfoInit(void *selfPtr, SEL _cmd, __unsafe_unretained NSString *bundlePath) {
-    void *result = LCATOrigAppInfoInitIMP ? LCATOrigAppInfoInitIMP(selfPtr, _cmd, bundlePath) : selfPtr;
-    if (result && LCATAppInfoLock && LCATLiveAppInfos) {
-        __unsafe_unretained id obj = (__bridge id)result;
-        [LCATAppInfoLock lock];
-        [LCATLiveAppInfos addObject:obj];
-        [LCATAppInfoLock unlock];
+BOOL LCATIsDarkGlassActive(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:kLCATDarkGlassModeKey] == nil) {
+        return YES; // Default: Dark frosted glass matching 学习面板 Pro aesthetic
     }
-    return result;
+    return [ud boolForKey:kLCATDarkGlassModeKey];
 }
 
-static NSString *LCATCanonicalPath(NSString *path) {
-    if (path.length == 0) return @"";
-    NSURL *u = [NSURL fileURLWithPath:path];
-    return u.URLByResolvingSymlinksInPath.path ?: path.stringByStandardizingPath;
+UIColor *LCATPrimaryAccentColor(void) {
+    NSInteger preset = [[NSUserDefaults standardUserDefaults] integerForKey:kLCATWallpaperPresetKey];
+    switch (preset) {
+        case 1:  return [UIColor colorWithRed:0.22 green:0.52 blue:0.88 alpha:1.0]; // 苹果雾蓝
+        case 2:  return [UIColor colorWithRed:0.18 green:0.66 blue:0.52 alpha:1.0]; // 极光薄荷
+        case 3:  return [UIColor colorWithRed:0.84 green:0.44 blue:0.54 alpha:1.0]; // 日落暖霞
+        default: return [UIColor colorWithRed:0.32 green:0.58 blue:1.00 alpha:1.0]; // 深空极光蓝
+    }
 }
 
-static id LCATSendId(id target, NSString *selectorName) {
-    if (!target) return nil;
-    SEL sel = NSSelectorFromString(selectorName);
-    if (![target respondsToSelector:sel]) return nil;
-    return ((id (*)(id, SEL))objc_msgSend)(target, sel);
+UIColor *LCATPrimaryTextColor(void) {
+    return LCATIsDarkGlassActive()
+        ? [UIColor colorWithWhite:0.98 alpha:1.0]
+        : [UIColor colorWithRed:0.10 green:0.12 blue:0.16 alpha:1.0];
 }
 
-static BOOL LCATSendBool(id target, NSString *selectorName, BOOL fallback) {
-    if (!target) return fallback;
-    SEL sel = NSSelectorFromString(selectorName);
-    if (![target respondsToSelector:sel]) return fallback;
-    return ((BOOL (*)(id, SEL))objc_msgSend)(target, sel);
+UIColor *LCATSecondaryTextColor(void) {
+    return LCATIsDarkGlassActive()
+        ? [UIColor colorWithWhite:0.78 alpha:0.92]
+        : [UIColor colorWithRed:0.32 green:0.36 blue:0.44 alpha:0.90];
 }
 
-static NSDictionary *LCATReadPlist(NSURL *url) {
-    if (!url) return nil;
-    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfURL:url];
-    return [dict isKindOfClass:NSDictionary.class] ? dict : nil;
+UIColor *LCATGlassBorderColor(void) {
+    return LCATIsDarkGlassActive()
+        ? [UIColor colorWithWhite:1.0 alpha:0.20]
+        : [UIColor colorWithWhite:1.0 alpha:0.65];
 }
 
-static NSString *LCATSafeString(id val) {
-    return [val isKindOfClass:NSString.class] ? (NSString *)val : nil;
+UIBlurEffectStyle LCATCardBlurStyle(void) {
+    return LCATIsDarkGlassActive()
+        ? UIBlurEffectStyleSystemUltraThinMaterialDark
+        : UIBlurEffectStyleSystemUltraThinMaterialLight;
 }
+
+#pragma mark - Window & App-Tab ViewController Finders
+
+UIWindow * _Nullable LCATGetActiveKeyWindow(void) {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]] &&
+            scene.activationState == UISceneActivationStateForegroundActive) {
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            for (UIWindow *w in ws.windows) {
+                if (w.isKeyWindow) return w;
+            }
+            if (ws.windows.firstObject) return ws.windows.firstObject;
+        }
+    }
+    return nil;
+}
+
+UIViewController * _Nullable LCATGetTopViewController(UIViewController * _Nullable root) {
+    if (!root) return nil;
+    while (root.presentedViewController) {
+        root = root.presentedViewController;
+    }
+    if ([root isKindOfClass:[UINavigationController class]]) {
+        return LCATGetTopViewController(((UINavigationController *)root).visibleViewController);
+    }
+    if ([root isKindOfClass:[UITabBarController class]]) {
+        return LCATGetTopViewController(((UITabBarController *)root).selectedViewController);
+    }
+    return root;
+}
+
+UITabBarController * _Nullable LCATFindTabBarController(UIViewController * _Nullable vc) {
+    if (!vc) return nil;
+    if ([vc isKindOfClass:[UITabBarController class]]) {
+        return (UITabBarController *)vc;
+    }
+    for (UIViewController *child in vc.childViewControllers) {
+        UITabBarController *found = LCATFindTabBarController(child);
+        if (found) return found;
+    }
+    return nil;
+}
+
+UIViewController * _Nullable LCATFindAppTabRootVC(UITabBarController * _Nullable tabVC) {
+    if (!tabVC || tabVC.viewControllers.count == 0) return nil;
+
+    NSArray<UIViewController *> *vcs = tabVC.viewControllers;
+    NSArray<UITabBarItem *> *items = tabVC.tabBar.items;
+
+    // 1. Exact title match ("App" / "Apps" / "应用" / "程序")
+    for (NSUInteger i = 0; i < vcs.count; i++) {
+        NSString *t1 = vcs[i].tabBarItem.title ?: @"";
+        NSString *t2 = (i < items.count) ? (items[i].title ?: @"") : @"";
+        for (NSString *t in @[t1, t2]) {
+            if ([t isEqualToString:@"App"] ||
+                [t isEqualToString:@"Apps"] ||
+                [t isEqualToString:@"应用"] ||
+                [t isEqualToString:@"程序"]) {
+                return vcs[i];
+            }
+        }
+    }
+
+    // 2. Fallback by tab count:
+    // 4-tab layout: [0: 源, 1: App, 2: 模块, 3: 设置] -> index 1
+    // 3-tab layout: [0: App, 1: 模块, 2: 设置] -> index 0
+    NSUInteger fallbackIndex = (vcs.count >= 4) ? 1 : 0;
+    return (fallbackIndex < vcs.count) ? vcs[fallbackIndex] : vcs.firstObject;
+}
+
+UINavigationController * _Nullable LCATFindNavigationControllerInVC(UIViewController * _Nullable vc) {
+    if (!vc) return nil;
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        return (UINavigationController *)vc;
+    }
+    for (UIViewController *child in vc.childViewControllers) {
+        UINavigationController *found = LCATFindNavigationControllerInVC(child);
+        if (found) return found;
+    }
+    return nil;
+}
+
+#pragma mark - Wallpaper Storage Helpers
+
+NSString *LCATWallpaperDocumentsPath(void) {
+    NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *base = docs.firstObject ?: NSTemporaryDirectory();
+    return [base stringByAppendingPathComponent:kLCATWallpaperFilename];
+}
+
+BOOL LCATHasCustomWallpaperFile(void) {
+    return [[NSFileManager defaultManager] fileExistsAtPath:LCATWallpaperDocumentsPath()];
+}
+
+UIImage * _Nullable LCATLoadSavedWallpaperImage(void) {
+    NSData *data = [NSData dataWithContentsOfFile:LCATWallpaperDocumentsPath()];
+    if (!data || data.length == 0) return nil;
+
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    if (!source) return [UIImage imageWithData:data];
+
+    size_t count = CGImageSourceGetCount(source);
+    if (count <= 1) {
+        CFRelease(source);
+        return [UIImage imageWithData:data];
+    }
+
+    NSMutableArray<UIImage *> *frames = [NSMutableArray arrayWithCapacity:count];
+    NSTimeInterval duration = 0.0;
+    for (size_t i = 0; i < count; i++) {
+        CGImageRef cgImg = CGImageSourceCreateImageAtIndex(source, i, NULL);
+        if (!cgImg) continue;
+        NSTimeInterval delay = 0.1;
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(source, i, NULL);
+        if (props) {
+            CFDictionaryRef gif = CFDictionaryGetValue(props, kCGImagePropertyGIFDictionary);
+            if (gif) {
+                NSNumber *unclamped = (__bridge NSNumber *)CFDictionaryGetValue(gif, kCGImagePropertyGIFUnclampedDelayTime);
+                NSNumber *d = (__bridge NSNumber *)CFDictionaryGetValue(gif, kCGImagePropertyGIFDelayTime);
+                double v = (unclamped && unclamped.doubleValue > 0) ? unclamped.doubleValue : d.doubleValue;
+                if (v > 0.011) delay = v;
+            }
+            CFRelease(props);
+        }
+        duration += delay;
+        [frames addObject:[UIImage imageWithCGImage:cgImg]];
+        CGImageRelease(cgImg);
+    }
+    CFRelease(source);
+    if (frames.count == 0) return [UIImage imageWithData:data];
+    return [UIImage animatedImageWithImages:frames duration:(duration > 0 ? duration : frames.count * 0.1)];
+}
+
+#pragma mark - LCATHostBridge Implementation
 
 @implementation LCATHostBridge
 
-+ (void)initialize {
-    if (self == [LCATHostBridge class]) {
-        LCATNativeIconCache = [NSCache new];
-        LCATNativeIconCache.countLimit = 120;
-        LCATNativeIconCache.totalCostLimit = 24 * 1024 * 1024;
-        LCATIconWorkQueue = dispatch_queue_create("com.lcanimetheme.icons", DISPATCH_QUEUE_SERIAL);
-        LCATSelectedContainerMap = [NSMutableDictionary dictionary];
-    }
-}
-
-+ (BOOL)isLiveContainerHostUI {
-    NSBundle *mainBundle = NSBundle.mainBundle;
-    NSString *bundlePath = mainBundle.bundlePath ?: @"";
-    NSString *lowerPath = bundlePath.lowercaseString;
-
-    // 1. Exclude App Extension / LiveProcess multitask processes
-    if ([lowerPath hasSuffix:@".appex"] || mainBundle.infoDictionary[@"NSExtension"] != nil) {
-        return NO;
-    }
-    NSString *execName = mainBundle.executablePath.lastPathComponent.lowercaseString ?: @"";
-    if ([execName isEqualToString:@"liveprocess"]) {
-        return NO;
-    }
-    if (LCATSendBool(NSClassFromString(@"LCSharedUtils"), @"isLiveProcess", NO)) {
-        return NO;
-    }
-
-    // 2. Exclude launched guest apps and built-in SideStore runtime
-    if ([lowerPath containsString:@"/documents/applications/"] ||
-        [lowerPath containsString:@"/livecontainer/applications/"] ||
-        [lowerPath containsString:@"/frameworks/sidestoreapp.framework"]) {
-        return NO;
-    }
-    id lcMainBundleObj = LCATSendId(NSUserDefaults.class, @"lcMainBundle");
-    if ([lcMainBundleObj isKindOfClass:NSBundle.class]) {
-        NSBundle *lcMain = (NSBundle *)lcMainBundleObj;
-        if (lcMain.bundlePath.length > 0 && bundlePath.length > 0 &&
-            ![LCATCanonicalPath(bundlePath) isEqualToString:LCATCanonicalPath(lcMain.bundlePath)]) {
-            return NO;
-        }
-    }
-
-    // 3. Recognize any re-signed / Live2 / Live3 / custom-bundled LiveContainer host
-    BOOL hasLCClasses = (NSClassFromString(@"LCAppInfo") != Nil ||
-                         NSClassFromString(@"LCSharedUtils") != Nil ||
-                         NSClassFromString(@"LCUtils") != Nil);
-    NSString *bid = mainBundle.bundleIdentifier.lowercaseString ?: @"";
-    BOOL hasLCBundleId = [bid containsString:@"livecontainer"];
-    BOOL hasLCScheme = NO;
-    NSArray *urlTypes = mainBundle.infoDictionary[@"CFBundleURLTypes"];
-    if ([urlTypes isKindOfClass:NSArray.class]) {
-        for (id item in urlTypes) {
-            if (![item isKindOfClass:NSDictionary.class]) continue;
-            NSArray *schemes = item[@"CFBundleURLSchemes"];
-            if (![schemes isKindOfClass:NSArray.class]) continue;
-            for (id s in schemes) {
-                if ([s isKindOfClass:NSString.class] && [((NSString *)s).lowercaseString hasPrefix:@"livecontainer"]) {
-                    hasLCScheme = YES;
-                    break;
-                }
-            }
-            if (hasLCScheme) break;
-        }
-    }
-
-    if (!hasLCClasses && !hasLCBundleId && !hasLCScheme) {
-        return NO;
-    }
-
-    if (!LCATCachedLCVersion) {
-        NSString *ver = LCATSafeString(mainBundle.infoDictionary[@"CFBundleShortVersionString"]);
-        if (ver.length > 0) LCATCachedLCVersion = ver;
-    }
-    return YES;
-}
-
-+ (void)installLiveAppInfoTrackerIfAvailable {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        LCATAppInfoLock = [NSLock new];
-        LCATLiveAppInfos = [NSHashTable weakObjectsHashTable];
-        Class cls = NSClassFromString(@"LCAppInfo");
-        if (!cls) return;
-        SEL initSel = NSSelectorFromString(@"initWithBundlePath:");
-        Method m = class_getInstanceMethod(cls, initSel);
-        if (!m) return;
-        IMP cur = method_getImplementation(m);
-        if (!cur || cur == (IMP)LCATTrackedAppInfoInit) return;
-        LCATOrigAppInfoInitIMP = (LCATRawInitIMP)cur;
-        method_setImplementation(m, (IMP)LCATTrackedAppInfoInit);
-        LCATLog(@"Installed lightweight LCAppInfo weak instance tracker for instant JIT/Tweak sync");
++ (instancetype)shared {
+    static LCATHostBridge *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[LCATHostBridge alloc] init];
     });
+    return inst;
 }
 
-+ (NSArray<id> *)liveAppInfosMatchingEntry:(LCATAppEntry *)entry {
-    if (!entry.bundleURL.path.length || !LCATAppInfoLock || !LCATLiveAppInfos) return @[];
-    NSString *targetRaw = entry.bundleURL.path.stringByStandardizingPath;
-    NSString *targetCanon = LCATCanonicalPath(entry.bundleURL.path);
-    NSMutableArray<id> *matches = [NSMutableArray array];
-    [LCATAppInfoLock lock];
-    NSArray<id> *snapshot = LCATLiveAppInfos.allObjects;
-    [LCATAppInfoLock unlock];
-    for (id obj in snapshot) {
-        NSString *bp = LCATSafeString(LCATSendId(obj, @"bundlePath"));
-        if (bp.length == 0) continue;
-        if ([bp.stringByStandardizingPath isEqualToString:targetRaw] ||
-            [LCATCanonicalPath(bp) isEqualToString:targetCanon]) {
-            [matches addObject:obj];
+- (NSArray<LCATAppEntry *> *)scanInstalledContainerApps {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *appsDir = [docs.firstObject stringByAppendingPathComponent:@"Applications"];
+
+    NSMutableArray<LCATAppEntry *> *results = [NSMutableArray array];
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:appsDir error:nil];
+    if (!entries) return results;
+
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSArray<NSString *> *pinnedList = [ud arrayForKey:kLCATPinnedAppsKey] ?: @[];
+    NSDictionary<NSString *, NSString *> *catMap = [ud dictionaryForKey:kLCATAppCategoryMapKey] ?: @{};
+
+    for (NSString *entry in entries) {
+        if (![entry hasSuffix:@".app"]) continue;
+        NSString *appFolder = [appsDir stringByAppendingPathComponent:entry];
+        NSString *plistPath = [appFolder stringByAppendingPathComponent:@"Info.plist"];
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+        if (!info) continue;
+
+        NSString *bundleId = info[@"CFBundleIdentifier"] ?: entry;
+        NSString *name = info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"] ?: [entry stringByDeletingPathExtension];
+        NSString *ver = info[@"CFBundleShortVersionString"] ?: info[@"CFBundleVersion"] ?: @"1.0";
+
+        LCATAppEntry *item = [[LCATAppEntry alloc] init];
+        item.bundleId = bundleId;
+        item.displayName = name;
+        item.versionString = ver;
+        item.folderPath = appFolder;
+        item.isPinned = [pinnedList containsObject:bundleId] || [pinnedList containsObject:entry];
+        item.iconImage = [self loadIconForAppFolder:appFolder infoDict:info];
+
+        if (catMap[bundleId]) {
+            item.category = catMap[bundleId];
+        } else {
+            item.category = [self inferCategoryForAppName:name bundleId:bundleId];
+        }
+
+        [results addObject:item];
+    }
+
+    return results;
+}
+
+- (nullable UIImage *)loadIconForAppFolder:(NSString *)appFolder infoDict:(NSDictionary *)info {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+
+    NSDictionary *iconsDict = info[@"CFBundleIcons"];
+    NSDictionary *primaryIcon = iconsDict[@"CFBundlePrimaryIcon"];
+    NSArray<NSString *> *iconFiles = primaryIcon[@"CFBundleIconFiles"];
+    if ([iconFiles isKindOfClass:[NSArray class]]) {
+        for (NSString *prefix in iconFiles.reverseObjectEnumerator) {
+            [candidates addObject:[NSString stringWithFormat:@"%@@3x.png", prefix]];
+            [candidates addObject:[NSString stringWithFormat:@"%@@2x.png", prefix]];
+            [candidates addObject:[NSString stringWithFormat:@"%@.png", prefix]];
         }
     }
-    return matches;
-}
+    [candidates addObjectsFromArray:@[@"AppIcon60x60@3x.png", @"AppIcon60x60@2x.png", @"AppIcon76x76@2x~ipad.png", @"Icon.png"]];
 
-+ (NSString *)detectedLiveContainerVersion {
-    return LCATCachedLCVersion ?: @"unknown";
-}
-
-+ (NSString *)currentJITEnablerDisplayName {
-    NSUserDefaults *group = [self appGroupDefaults];
-    id rawObj = [group objectForKey:@"LCJITEnablerType"];
-    if (!rawObj) {
-        NSString *stikFw = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/StikJIT.framework"];
-        if ([NSFileManager.defaultManager fileExistsAtPath:stikFw]) {
-            return @"内置 StikJIT";
+    for (NSString *fileName in candidates) {
+        NSString *fullPath = [appFolder stringByAppendingPathComponent:fileName];
+        if ([fm fileExistsAtPath:fullPath]) {
+            UIImage *img = [UIImage imageWithContentsOfFile:fullPath];
+            if (img) return img;
         }
-        return @"StikDebug / 默认";
     }
-    NSInteger raw = [group integerForKey:@"LCJITEnablerType"];
-    switch (raw) {
-        case 0: return @"SideJITServer / JITStreamer 2.0";
-        case 1: return @"StikDebug (外置)";
-        case 2: return @"JITStreamer-EB";
-        case 3: return @"StikDebug (LiveContainer 内)";
-        case 4: return @"SideStore";
-        case 5: return @"StosDebug";
-        case 6: return @"StosDebug (LiveContainer 内)";
-        case 7: return @"内置 StikJIT (免跳转)";
-        case 8: return @"内置 StikDebug (3.3.0)";
-        default: return [NSString stringWithFormat:@"JIT 引擎 #%ld", (long)raw];
-    }
-}
 
-+ (NSString *)displayLabelForJITScript:(nullable NSString *)scriptJs {
-    if (scriptJs.length == 0) return @"默认 (无脚本/自动)";
-    if ([scriptJs isEqualToString:@"auto"]) return @"自动匹配 (StikDebug 规则)";
-    if ([scriptJs isEqualToString:@"/Frameworks/StikJIT.framework/universal.js"]) return @"universal.js";
-    if ([scriptJs isEqualToString:@"/Frameworks/StikJIT.framework/legacy.js"]) return @"legacy.js";
-    if ([scriptJs isEqualToString:@"/Geode.js"]) return @"Geode.js";
-    if ([scriptJs isEqualToString:@"/maciOS.js"]) return @"maciOS.js";
-    return @"自定义脚本 (.js)";
-}
-
-+ (nullable NSString *)appUrlScheme {
-    NSString *scheme = LCATSafeString(LCATSendId(NSClassFromString(@"LCUtils"), @"appUrlScheme"));
-    if (scheme.length > 0) return scheme;
-    scheme = LCATSafeString(LCATSendId(NSUserDefaults.class, @"lcAppUrlScheme"));
-    if (scheme.length > 0) return scheme;
-    NSArray *urlTypes = NSBundle.mainBundle.infoDictionary[@"CFBundleURLTypes"];
-    if ([urlTypes isKindOfClass:NSArray.class] && urlTypes.count > 0) {
-        NSString *fallbackScheme = nil;
-        for (id item in urlTypes) {
-            if (![item isKindOfClass:NSDictionary.class]) continue;
-            NSArray *schemes = item[@"CFBundleURLSchemes"];
-            if (![schemes isKindOfClass:NSArray.class]) continue;
-            for (id s in schemes) {
-                NSString *str = LCATSafeString(s);
-                if (str.length == 0) continue;
-                if (!fallbackScheme) fallbackScheme = str;
-                if ([str.lowercaseString hasPrefix:@"livecontainer"]) {
-                    return str;
-                }
+    // Fallback: pick highest-resolution AppIcon*.png in bundle folder
+    NSArray<NSString *> *files = [fm contentsOfDirectoryAtPath:appFolder error:nil];
+    NSString *bestFile = nil;
+    unsigned long long bestSize = 0;
+    for (NSString *f in files) {
+        if (([f hasPrefix:@"AppIcon"] || [f hasPrefix:@"Icon"]) && [f hasSuffix:@".png"]) {
+            NSString *p = [appFolder stringByAppendingPathComponent:f];
+            NSDictionary *attrs = [fm attributesOfItemAtPath:p error:nil];
+            unsigned long long sz = [attrs fileSize];
+            if (sz > bestSize) {
+                bestSize = sz;
+                bestFile = p;
             }
         }
-        return fallbackScheme;
+    }
+    if (bestFile) {
+        return [UIImage imageWithContentsOfFile:bestFile];
+    }
+
+    // Last resort: check bundle Assets.car via NSBundle
+    NSBundle *appBundle = [NSBundle bundleWithPath:appFolder];
+    if (appBundle) {
+        UIImage *assetIcon = [UIImage imageNamed:@"AppIcon" inBundle:appBundle compatibleWithTraitCollection:nil];
+        if (assetIcon) return assetIcon;
     }
     return nil;
 }
 
-+ (BOOL)isSecondaryLiveContainer {
-    NSString *scheme = [self appUrlScheme];
-    if (scheme.length == 0) return NO;
-    return ![scheme.lowercaseString isEqualToString:@"livecontainer"];
+- (NSString *)inferCategoryForAppName:(NSString *)name bundleId:(NSString *)bundleId {
+    NSString *lower = [[NSString stringWithFormat:@"%@ %@", name, bundleId] lowercaseString];
+    if ([lower containsString:@"delta"] || [lower containsString:@"ppsspp"] ||
+        [lower containsString:@"emu"] || [lower containsString:@"kirikiroid"] ||
+        [lower containsString:@"3ds"] || [lower containsString:@"dolphin"]) {
+        return @"模拟器";
+    }
+    if ([lower containsString:@"troll"] || [lower containsString:@"decrypt"] ||
+        [lower containsString:@"解密"] || [lower containsString:@"camera"] ||
+        [lower containsString:@"面板"] || [lower containsString:@"tool"] ||
+        [lower containsString:@"ipadn"]) {
+        return @"工具";
+    }
+    if ([lower containsString:@"game"] || [lower containsString:@"genshin"] ||
+        [lower containsString:@"honkai"] || [lower containsString:@"pubg"]) {
+        return @"大型游戏";
+    }
+    return @"全部";
 }
 
-+ (BOOL)isBuiltInSideStoreAvailable {
-    if (LCATSendBool(NSUserDefaults.class, @"sideStoreExist", NO)) return YES;
-    NSString *fwPath = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/SideStoreApp.framework"];
-    return [NSFileManager.defaultManager fileExistsAtPath:fwPath];
-}
+- (void)launchContainerApp:(LCATAppEntry *)app withJIT:(BOOL)enableJIT {
+    if (!app) return;
+    NSString *folderName = [app.folderPath lastPathComponent];
+    NSString *encoded = [folderName stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+    NSString *urlStr = enableJIT
+        ? [NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@&jit=1", encoded]
+        : [NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@", encoded];
 
-+ (nullable NSUserDefaults *)appGroupDefaults {
-    id direct = LCATSendId(NSClassFromString(@"LCUtils"), @"appGroupUserDefault");
-    if ([direct isKindOfClass:NSUserDefaults.class]) return (NSUserDefaults *)direct;
-    NSString *groupID = LCATSafeString(LCATSendId(NSClassFromString(@"LCSharedUtils"), @"appGroupID"));
-    if (groupID.length == 0) return NSUserDefaults.standardUserDefaults;
-    return [[NSUserDefaults alloc] initWithSuiteName:groupID] ?: NSUserDefaults.standardUserDefaults;
-}
-
-+ (Class _Nullable)builtInThemeHostBridgeClass {
-    return NSClassFromString(@"LCBuiltInThemeHostBridge");
-}
-
-+ (BOOL)hasBuiltInThemeHostBridge {
-    return [self builtInThemeHostBridgeClass] != Nil;
-}
-
-+ (BOOL)isHostHiddenAppUnlocked {
-    Class cls = [self builtInThemeHostBridgeClass];
-    SEL sel = NSSelectorFromString(@"isHiddenAppUnlocked");
-    if (cls && [cls respondsToSelector:sel]) {
-        return ((BOOL (*)(id, SEL))objc_msgSend)(cls, sel);
-    }
-    return NO;
-}
-
-+ (void)setHostHiddenAppUnlocked:(BOOL)unlocked {
-    Class cls = [self builtInThemeHostBridgeClass];
-    SEL sel = NSSelectorFromString(@"setHiddenAppUnlocked:");
-    if (cls && [cls respondsToSelector:sel]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(cls, sel, unlocked);
-    }
-}
-
-+ (NSString *)localizedHostStringForKey:(NSString *)key fallback:(NSString *)fallback {
-    if (key.length == 0) return fallback ?: @"";
-    Class utilsCls = NSClassFromString(@"LCSharedUtils");
-    SEL locSel = NSSelectorFromString(@"localizedAppStringForKey:");
-    if (utilsCls && [utilsCls respondsToSelector:locSel]) {
-        NSString *val = ((id (*)(id, SEL, id))objc_msgSend)(utilsCls, locSel, key);
-        if ([val isKindOfClass:NSString.class] && val.length > 0 && ![val isEqualToString:key]) {
-            return val;
-        }
-    }
-    NSBundle *bundle = LCATSendId(NSUserDefaults.class, @"lcMainBundle") ?: NSBundle.mainBundle;
-    NSString *missing = @"__LCATMissingLoc__";
-    NSString *val = [bundle localizedStringForKey:key value:missing table:nil];
-    if (val.length > 0 && ![val isEqualToString:missing] && ![val isEqualToString:key]) {
-        return val;
-    }
-    return fallback ?: key;
-}
-
-+ (NSString *)localizedMyAppsTitle {
-    return [self localizedHostStringForKey:@"lc.appList.myApps" fallback:@"My Apps"];
-}
-
-+ (NSString *)localizedAppCounterForCount:(NSUInteger)count {
-    NSBundle *bundle = LCATSendId(NSUserDefaults.class, @"lcMainBundle") ?: NSBundle.mainBundle;
-    NSString *fmt = [bundle localizedStringForKey:@"lc.appList.appCounter %lld" value:@"" table:nil];
-    if (fmt.length == 0 || [fmt isEqualToString:@"lc.appList.appCounter %lld"]) {
-        fmt = [bundle localizedStringForKey:@"lc.appList.appCounter" value:@"共 %lld 个应用" table:nil];
-    }
-    if (fmt.length == 0 || ![fmt containsString:@"%"]) {
-        return [NSString stringWithFormat:@"共 %lu 个应用", (unsigned long)count];
-    }
-    return [NSString localizedStringWithFormat:fmt, (long long)count];
-}
-
-+ (NSArray<LCATAppEntry *> *)scanInstalledAppsIncludingHidden:(BOOL)includeHidden
-                                                   savedOrder:(nullable NSArray<NSString *> *)savedOrder
-                                                     statsOut:(LCATScanStats **)statsOut {
-    NSFileManager *fm = NSFileManager.defaultManager;
-    LCATScanStats *stats = [LCATScanStats new];
-    BOOL secondaryLC = [self isSecondaryLiveContainer];
-
-    NSMutableArray<NSDictionary *> *roots = [NSMutableArray array];
-    NSURL *docs = [fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
-    if (!secondaryLC && docs) {
-        [roots addObject:@{@"url": [docs URLByAppendingPathComponent:@"Applications"], @"shared": @NO}];
-    }
-    NSURL *groupURL = LCATSendId(NSClassFromString(@"LCSharedUtils"), @"appGroupPath");
-    if (![groupURL isKindOfClass:NSURL.class]) {
-        NSString *groupStr = LCATSafeString(LCATSendId(NSUserDefaults.class, @"lcAppGroupPath"));
-        if (groupStr.length > 0) groupURL = [NSURL fileURLWithPath:groupStr];
-    }
-    if (!groupURL) {
-        groupURL = [fm containerURLForSecurityApplicationGroupIdentifier:@"group.com.SideStore.SideStore"];
-    }
-    if (groupURL) {
-        [roots addObject:@{@"url": [groupURL URLByAppendingPathComponent:@"LiveContainer/Applications"], @"shared": @YES}];
-    }
-
-    NSMutableArray<LCATAppEntry *> *entries = [NSMutableArray array];
-    NSMutableSet<NSString *> *seenPaths = [NSMutableSet set];
-    NSMutableSet<NSString *> *seenFolders = [NSMutableSet set];
-    NSMutableSet<NSString *> *ambiguousFolders = [NSMutableSet set];
-
-    for (NSDictionary *rootInfo in roots) {
-        NSURL *root = rootInfo[@"url"];
-        BOOL isShared = [rootInfo[@"shared"] boolValue];
-        NSArray<NSURL *> *items = [fm contentsOfDirectoryAtURL:root
-                                    includingPropertiesForKeys:nil
-                                                       options:NSDirectoryEnumerationSkipsHiddenFiles
-                                                         error:nil];
-        for (NSURL *url in items) {
-            if (![url.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
-            NSString *canonical = url.URLByResolvingSymlinksInPath.path ?: url.path;
-            if ([seenPaths containsObject:canonical]) continue;
-            [seenPaths addObject:canonical];
-
-            NSString *folder = url.lastPathComponent;
-            if ([seenFolders containsObject:folder]) {
-                [ambiguousFolders addObject:folder];
-            }
-            [seenFolders addObject:folder];
-
-            NSURL *infoURL = [url URLByAppendingPathComponent:@"Info.plist"];
-            NSURL *metaURL = [url URLByAppendingPathComponent:@"LCAppInfo.plist"];
-            NSDictionary *info = LCATReadPlist(infoURL);
-            BOOL metaExists = [fm fileExistsAtPath:metaURL.path];
-            NSDictionary *meta = metaExists ? LCATReadPlist(metaURL) : nil;
-            if (!info || (metaExists && !meta)) {
-                stats.damagedCount++;
-                continue;
-            }
-            // Skip 32-bit emulator runtime helper entries
-            if ([info[@"LC32BitTranslationLayer"] boolValue]) continue;
-
-            BOOL hidden = [info[@"isHidden"] boolValue] || [meta[@"isHidden"] boolValue];
-            if (hidden) {
-                stats.hiddenCount++;
-                if (!includeHidden) continue;
-            }
-
-            LCATAppEntry *entry = [LCATAppEntry new];
-            entry.bundleURL = url;
-            entry.folderName = folder;
-            entry.storageKey = [NSString stringWithFormat:@"%@_%@", isShared ? @"shared" : @"private", LCATSanitizeFolderKey(folder)];
-            entry.isShared = isShared;
-            entry.isHidden = hidden;
-            entry.isLocked = [meta[@"isLocked"] boolValue];
-            entry.isJITNeeded = [meta[@"isJITNeeded"] boolValue] || [meta[@"is32bit"] boolValue];
-            entry.is32Bit = [meta[@"is32bit"] boolValue];
-
-            NSString *bid = [meta[@"doUseLCBundleId"] boolValue] ? LCATSafeString(meta[@"LCOrignalBundleIdentifier"]) : nil;
-            if (bid.length == 0) bid = LCATSafeString(info[@"CFBundleIdentifier"]);
-            entry.bundleId = bid ?: folder;
-
-            NSString *disp = LCATSafeString(info[@"CFBundleDisplayName"]);
-            if (disp.length == 0) disp = LCATSafeString(info[@"CFBundleName"]);
-            if (disp.length == 0) disp = LCATSafeString(info[@"CFBundleExecutable"]);
-            if (disp.length == 0) disp = folder.stringByDeletingPathExtension;
-            entry.originalName = disp;
-
-            entry.version = LCATSafeString(info[@"CFBundleShortVersionString"]) ?: LCATSafeString(info[@"CFBundleVersion"]);
-            entry.dataUUID = LCATSafeString(meta[@"LCDataUUID"]);
-            entry.tweakFolder = LCATSafeString(meta[@"LCTweakFolder"]);
-            entry.jitLaunchScriptJs = LCATSafeString(meta[@"jitLaunchScriptJs"]);
-            entry.remark = LCATSafeString(meta[@"remark"]);
-            if ([meta[@"lastLaunched"] isKindOfClass:NSDate.class]) {
-                entry.lastLaunched = meta[@"lastLaunched"];
-            }
-            if ([meta[@"LCContainers"] isKindOfClass:NSArray.class]) {
-                entry.containers = meta[@"LCContainers"];
-            } else {
-                entry.containers = @[];
-            }
-            [entries addObject:entry];
-        }
-    }
-
-    // Disambiguate private vs shared collisions cleanly (native livecontainer-launch resolves private-first)
-    if (ambiguousFolders.count > 0) {
-        NSUInteger before = entries.count;
-        [entries filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(LCATAppEntry *e, NSDictionary *b) {
-            if ([ambiguousFolders containsObject:e.folderName] && e.isShared) return NO;
-            return YES;
-        }]];
-        stats.ambiguousCount = before - entries.count;
-    }
-
-    NSMutableDictionary<NSString *, NSNumber *> *rank = [NSMutableDictionary dictionary];
-    for (id key in savedOrder) {
-        if ([key isKindOfClass:NSString.class]) {
-            rank[(NSString *)key] = @(rank.count);
-        }
-    }
-    [entries sortUsingComparator:^NSComparisonResult(LCATAppEntry *a, LCATAppEntry *b) {
-        if (a.isHidden != b.isHidden) return a.isHidden ? NSOrderedDescending : NSOrderedAscending;
-        NSNumber *ra = rank[a.folderName] ?: rank[a.storageKey];
-        NSNumber *rb = rank[b.folderName] ?: rank[b.storageKey];
-        if (ra && rb) return [ra compare:rb];
-        if (ra) return NSOrderedAscending;
-        if (rb) return NSOrderedDescending;
-        return [a.originalName localizedStandardCompare:b.originalName];
-    }];
-
-    stats.visibleCount = entries.count;
-    if (statsOut) *statsOut = stats;
-    return entries;
-}
-
-+ (BOOL)isDarkModeIconEnabled {
-    NSUserDefaults *group = [self appGroupDefaults];
-    if (group && [group objectForKey:@"darkModeIcon"] != nil) {
-        return [group boolForKey:@"darkModeIcon"];
-    }
-    return [NSUserDefaults.standardUserDefaults boolForKey:@"darkModeIcon"];
-}
-
-+ (nullable UIImage *)cachedNativeIconForEntry:(LCATAppEntry *)entry darkMode:(BOOL)darkMode {
-    if (!entry.bundleURL.path.length) return nil;
-    NSString *cacheKey = [NSString stringWithFormat:@"%@:%d", entry.bundleURL.path, darkMode ? 1 : 0];
-    return [LCATNativeIconCache objectForKey:cacheKey];
-}
-
-+ (nullable UIImage *)fastBundleIconForEntry:(LCATAppEntry *)entry {
-    return [self fastBundleIconForEntry:entry darkMode:[self isDarkModeIconEnabled]];
-}
-
-+ (nullable UIImage *)fastBundleIconForEntry:(LCATAppEntry *)entry darkMode:(BOOL)darkMode {
-    if (!entry.bundleURL) return nil;
-    NSArray<NSString *> *candidates = darkMode
-        ? @[
-            @"LCAppIconDark.png", @"LCAppIconLight.png",
-            @"AppIcon60x60@3x.png", @"AppIcon60x60@2x.png",
-            @"AppIcon76x76@2x~ipad.png", @"Icon-60@3x.png", @"Icon-60@2x.png"
-          ]
-        : @[
-            @"LCAppIconLight.png",
-            @"AppIcon60x60@3x.png", @"AppIcon60x60@2x.png",
-            @"AppIcon76x76@2x~ipad.png", @"Icon-60@3x.png", @"Icon-60@2x.png",
-            @"LCAppIconDark.png"
-          ];
-    for (NSString *name in candidates) {
-        NSString *p = [entry.bundleURL URLByAppendingPathComponent:name].path;
-        UIImage *img = [UIImage imageWithContentsOfFile:p];
-        if (img) return img;
-    }
-    // Check CFBundleIcons primary icon files
-    NSDictionary *info = LCATReadPlist([entry.bundleURL URLByAppendingPathComponent:@"Info.plist"]);
-    NSArray *files = info[@"CFBundleIcons"][@"CFBundlePrimaryIcon"][@"CFBundleIconFiles"];
-    if ([files isKindOfClass:NSArray.class]) {
-        for (NSString *base in files.reverseObjectEnumerator) {
-            if (![base isKindOfClass:NSString.class]) continue;
-            for (NSString *suffix in @[@"@3x.png", @"@2x.png", @".png", @""]) {
-                NSString *p = [entry.bundleURL URLByAppendingPathComponent:[base stringByAppendingString:suffix]].path;
-                UIImage *img = [UIImage imageWithContentsOfFile:p];
-                if (img) return img;
-            }
-        }
-    }
-    return nil;
-}
-
-+ (void)loadNativeIconForEntry:(LCATAppEntry *)entry
-                      darkMode:(BOOL)darkMode
-                    completion:(void (^)(UIImage * _Nullable image))completion {
-    if (!entry || !completion) return;
-    NSString *cacheKey = [NSString stringWithFormat:@"%@:%d", entry.bundleURL.path, darkMode ? 1 : 0];
-    UIImage *cached = [LCATNativeIconCache objectForKey:cacheKey];
-    if (cached) {
-        completion(cached);
-        return;
-    }
-    dispatch_async(LCATIconWorkQueue, ^{
-        UIImage *img = nil;
-        NSString *diskName = darkMode ? @"LCAppIconDark.png" : @"LCAppIconLight.png";
-        NSString *diskPath = [entry.bundleURL URLByAppendingPathComponent:diskName].path;
-        if ([NSFileManager.defaultManager fileExistsAtPath:diskPath]) {
-            img = [UIImage imageWithContentsOfFile:diskPath];
-        }
-        if (!img) {
-            SEL sel = NSSelectorFromString(@"generateIconForBundleURL:style:hasBorder:");
-            if ([UIImage.class respondsToSelector:sel]) {
-                @try {
-                    NSInteger style = darkMode ? 1 : 0;
-                    img = ((id (*)(id, SEL, id, NSInteger, BOOL))objc_msgSend)(UIImage.class, sel, entry.bundleURL, style, NO);
-                } @catch (__unused NSException *ex) {
-                    img = nil;
-                }
-            }
-        }
-        if (!img) img = [self fastBundleIconForEntry:entry darkMode:darkMode];
-        if (img) {
-            NSUInteger cost = (NSUInteger)(img.size.width * img.size.height * img.scale * img.scale * 4.0);
-            [LCATNativeIconCache setObject:img forKey:cacheKey cost:cost];
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            completion(img);
-        });
-    });
-}
-
-+ (void)purgeIconCache {
-    [LCATNativeIconCache removeAllObjects];
-}
-
-+ (BOOL)shouldLaunchInMultitaskForEntry:(LCATAppEntry *)entry {
-    if (!entry) return NO;
-    Class cls = [self builtInThemeHostBridgeClass];
-    SEL sel = NSSelectorFromString(@"shouldLaunchInMultitaskForBundlePath:folderName:isShared:");
-    if (cls && [cls respondsToSelector:sel]) {
-        return ((BOOL (*)(id, SEL, id, id, BOOL))objc_msgSend)(cls, sel, entry.bundleURL.path ?: @"", entry.folderName ?: @"", entry.isShared);
-    }
-    if (@available(iOS 16.0, *)) {
-        NSDictionary *meta = LCATReadPlist([entry.bundleURL URLByAppendingPathComponent:@"LCAppInfo.plist"]);
-        NSInteger spec = [meta[@"MultitaskSpecified"] integerValue];
-        if (spec == 2) return YES;
-        if (spec == 1) return NO;
-        return [NSUserDefaults.standardUserDefaults boolForKey:@"LCLaunchInMultitaskMode"];
-    }
-    return NO;
-}
-
-+ (nullable NSString *)resolvedContainerFolderForEntry:(LCATAppEntry *)entry explicitUUID:(nullable NSString *)containerUUID {
-    if (containerUUID.length > 0 && LCATIsSafeRelativePath(containerUUID)) return containerUUID;
-    if (entry.dataUUID.length > 0 && LCATIsSafeRelativePath(entry.dataUUID)) return entry.dataUUID;
-    for (NSDictionary *c in entry.containers) {
-        if (![c isKindOfClass:NSDictionary.class]) continue;
-        NSString *folder = LCATSafeString(c[@"folderName"]);
-        if (folder.length > 0 && LCATIsSafeRelativePath(folder)) return folder;
-    }
-    return nil;
-}
-
-+ (nullable NSString *)activeContainerFolderForEntry:(LCATAppEntry *)entry {
-    if (!entry) return nil;
-    Class cls = [self builtInThemeHostBridgeClass];
-    SEL sel = NSSelectorFromString(@"selectedContainerFolderForBundlePath:folderName:isShared:");
-    if (cls && [cls respondsToSelector:sel]) {
-        NSString *hostFolder = LCATSafeString(((id (*)(id, SEL, id, id, BOOL))objc_msgSend)(cls, sel, entry.bundleURL.path ?: @"", entry.folderName ?: @"", entry.isShared));
-        if (hostFolder.length > 0) {
-            if (entry.storageKey.length > 0) LCATSelectedContainerMap[entry.storageKey] = hostFolder;
-            return hostFolder;
-        }
-    }
-    NSString *cached = entry.storageKey.length ? LCATSelectedContainerMap[entry.storageKey] : nil;
-    if (cached.length > 0) {
-        for (NSDictionary *c in entry.containers) {
-            if ([c isKindOfClass:NSDictionary.class] && [LCATSafeString(c[@"folderName"]) isEqualToString:cached]) {
-                return cached;
-            }
-        }
-    }
-    return [self resolvedContainerFolderForEntry:entry explicitUUID:nil];
-}
-
-+ (BOOL)selectContainerFolder:(NSString *)containerFolder forEntry:(LCATAppEntry *)entry {
-    if (!entry || containerFolder.length == 0) return NO;
-    if (entry.storageKey.length > 0) {
-        LCATSelectedContainerMap[entry.storageKey] = containerFolder;
-    }
-    Class cls = [self builtInThemeHostBridgeClass];
-    SEL sel = NSSelectorFromString(@"selectContainerFolder:forBundlePath:folderName:isShared:");
-    if (cls && [cls respondsToSelector:sel]) {
-        return ((BOOL (*)(id, SEL, id, id, id, BOOL))objc_msgSend)(cls, sel, containerFolder, entry.bundleURL.path ?: @"", entry.folderName ?: @"", entry.isShared);
-    }
-    return YES;
-}
-
-+ (void)launchEntry:(LCATAppEntry *)entry
-      containerUUID:(nullable NSString *)containerUUID
-           forceJIT:(nullable NSNumber *)forceJIT
-         completion:(nullable void (^)(BOOL accepted, NSString * _Nullable errorMessage))completion {
-    [self launchEntry:entry containerUUID:containerUUID multitask:nil forceJIT:forceJIT completion:completion];
-}
-
-+ (void)launchEntry:(LCATAppEntry *)entry
-      containerUUID:(nullable NSString *)containerUUID
-          multitask:(nullable NSNumber *)multitask
-           forceJIT:(nullable NSNumber *)forceJIT
-         completion:(nullable void (^)(BOOL accepted, NSString * _Nullable errorMessage))completion {
-    if (!entry || entry.folderName.length == 0) {
-        if (completion) completion(NO, @"无效的应用条目");
-        return;
-    }
-    NSString *resolvedContainer = containerUUID.length > 0 ? containerUUID : [self activeContainerFolderForEntry:entry];
-
-    Class cls = [self builtInThemeHostBridgeClass];
-    SEL bridgeSel = NSSelectorFromString(@"launchAppWithBundlePath:folderName:isShared:containerFolder:multitask:forceJIT:completion:");
-    if (cls && [cls respondsToSelector:bridgeSel]) {
-        [NSNotificationCenter.defaultCenter postNotificationName:LCATPrepareForGameLaunchNotification object:entry];
-        void (^wrapped)(BOOL, NSString * _Nullable) = ^(BOOL accepted, NSString * _Nullable err) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (completion) completion(accepted, err);
-            });
-        };
-        ((void (*)(id, SEL, id, id, BOOL, id, id, id, id))objc_msgSend)(
-            cls,
-            bridgeSel,
-            entry.bundleURL.path ?: @"",
-            entry.folderName ?: @"",
-            entry.isShared,
-            resolvedContainer,
-            multitask,
-            forceJIT,
-            [wrapped copy]
-        );
-        return;
-    }
-
-    if (multitask != nil) {
-        if (completion) {
-            completion(NO, @"当前独立主题模式暂不支持直接切换多任务模式启动，请切回原版列表或内置三合一版使用。");
-        }
-        return;
-    }
-
-    NSString *scheme = [self appUrlScheme];
-    if (scheme.length == 0) {
-        if (completion) completion(NO, @"LiveContainer 未暴露 URL Scheme，请切换至原版列表启动。");
-        return;
-    }
-
-    // Notify all visual/audio engines to release memory & stop audio BEFORE launch!
-    [NSNotificationCenter.defaultCenter postNotificationName:LCATPrepareForGameLaunchNotification object:entry];
-
-    NSURLComponents *comp = [NSURLComponents new];
-    comp.scheme = scheme;
-    comp.host = @"livecontainer-launch";
-    NSMutableArray<NSURLQueryItem *> *items = [NSMutableArray arrayWithObject:[NSURLQueryItem queryItemWithName:@"bundle-name" value:entry.folderName]];
-    if (resolvedContainer.length > 0) {
-        [items addObject:[NSURLQueryItem queryItemWithName:@"container-folder-name" value:resolvedContainer]];
-    }
-    NSNumber *effectiveForceJIT = forceJIT;
-    if (effectiveForceJIT == nil && !entry.is32Bit) {
-        // Belt-and-suspenders: if live LCAppInfo wasn't captured for this entry, pass &jit=true/false
-        // so LiveContainer's launchAppWithBundleId still obeys the user's toggled JIT preference.
-        if ([self liveAppInfosMatchingEntry:entry].count == 0) {
-            effectiveForceJIT = @(entry.isJITNeeded);
-        }
-    }
-    if (effectiveForceJIT != nil) {
-        [items addObject:[NSURLQueryItem queryItemWithName:@"jit" value:effectiveForceJIT.boolValue ? @"true" : @"false"]];
-    }
-    comp.queryItems = items;
-    NSURL *launchURL = comp.URL;
-    if (!launchURL) {
-        if (completion) completion(NO, @"无法构造启动链接");
-        return;
-    }
-
-    LCATLog(@"Launching via native URL scheme (jit=%@, customContainer=%@)", forceJIT ?: @"default", resolvedContainer.length ? @"yes" : @"no");
-    [UIApplication.sharedApplication openURL:launchURL options:@{} completionHandler:^(BOOL success) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (completion) {
-                completion(success, success ? nil : @"系统拒绝了启动请求，请切回原版列表尝试。");
-            }
-        });
-    }];
-}
-
-+ (void)launchBuiltInSideStoreWithCompletion:(nullable void (^)(BOOL accepted, NSString * _Nullable errorMessage))completion {
-    if (![self isBuiltInSideStoreAvailable]) {
-        if (completion) completion(NO, @"当前 LiveContainer 未内置 SideStore");
-        return;
-    }
-    [NSNotificationCenter.defaultCenter postNotificationName:LCATPrepareForGameLaunchNotification object:nil];
-    NSString *scheme = [self appUrlScheme];
-    if (scheme.length == 0) {
-        if (completion) completion(NO, @"未找到 LiveContainer URL Scheme");
-        return;
-    }
-    NSURLComponents *comp = [NSURLComponents new];
-    comp.scheme = scheme;
-    comp.host = @"livecontainer-launch";
-    comp.queryItems = @[[NSURLQueryItem queryItemWithName:@"bundle-name" value:@"builtinSideStore"]];
-    [UIApplication.sharedApplication openURL:comp.URL options:@{} completionHandler:^(BOOL success) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (completion) completion(success, success ? nil : @"无法启动内置 SideStore");
-        });
-    }];
-}
-
-+ (BOOL)setEntry:(LCATAppEntry *)entry hidden:(BOOL)hidden error:(NSError **)error {
-    if (!entry.bundleURL) return NO;
-    Class cls = [self builtInThemeHostBridgeClass];
-    SEL hostSel = NSSelectorFromString(@"setAppHidden:bundlePath:folderName:isShared:");
-    if (cls && [cls respondsToSelector:hostSel]) {
-        BOOL ok = ((BOOL (*)(id, SEL, BOOL, id, id, BOOL))objc_msgSend)(cls, hostSel, hidden, entry.bundleURL.path ?: @"", entry.folderName ?: @"", entry.isShared);
-        if (ok) {
-            entry.isHidden = hidden;
-            if (hidden) entry.isLocked = YES;
-            return YES;
-        }
-    }
-    BOOL syncedLive = NO;
-    SEL sel = NSSelectorFromString(@"setIsHidden:");
-    for (id infoObj in [self liveAppInfosMatchingEntry:entry]) {
-        if ([infoObj respondsToSelector:sel]) {
-            @try {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(infoObj, sel, hidden);
-                syncedLive = YES;
-            } @catch (__unused NSException *ex) {}
-        }
-    }
-    NSURL *metaURL = [entry.bundleURL URLByAppendingPathComponent:@"LCAppInfo.plist"];
-    NSMutableDictionary *meta = [[NSDictionary dictionaryWithContentsOfURL:metaURL] mutableCopy] ?: [NSMutableDictionary dictionary];
-    if (!syncedLive || [meta[@"isHidden"] boolValue] != hidden) {
-        meta[@"isHidden"] = @(hidden);
-        if (hidden) meta[@"isLocked"] = @YES;
-        NSData *data = [NSPropertyListSerialization dataWithPropertyList:meta format:NSPropertyListBinaryFormat_v1_0 options:0 error:error];
-        if (!data) return NO;
-        if (![data writeToURL:metaURL options:NSDataWritingAtomic error:error]) return NO;
-    }
-    entry.isHidden = hidden;
-    if (hidden) entry.isLocked = YES;
-    return YES;
-}
-
-+ (BOOL)setEntry:(LCATAppEntry *)entry tweakFolder:(nullable NSString *)tweakFolder error:(NSError **)error {
-    if (!entry.bundleURL) return NO;
-    NSString *normalized = tweakFolder.length > 0 ? tweakFolder : nil;
-    BOOL syncedLive = NO;
-    SEL sel = NSSelectorFromString(@"setTweakFolder:");
-    for (id infoObj in [self liveAppInfosMatchingEntry:entry]) {
-        if ([infoObj respondsToSelector:sel]) {
-            @try {
-                ((void (*)(id, SEL, id))objc_msgSend)(infoObj, sel, normalized);
-                syncedLive = YES;
-            } @catch (__unused NSException *ex) {}
-        }
-    }
-    NSURL *metaURL = [entry.bundleURL URLByAppendingPathComponent:@"LCAppInfo.plist"];
-    NSMutableDictionary *meta = [[NSDictionary dictionaryWithContentsOfURL:metaURL] mutableCopy] ?: [NSMutableDictionary dictionary];
-    NSString *diskVal = LCATSafeString(meta[@"LCTweakFolder"]);
-    BOOL matchesDisk = (normalized == nil && diskVal.length == 0) || (normalized != nil && [diskVal isEqualToString:normalized]);
-    if (!syncedLive || !matchesDisk) {
-        if (normalized.length > 0) {
-            meta[@"LCTweakFolder"] = normalized;
-        } else {
-            [meta removeObjectForKey:@"LCTweakFolder"];
-        }
-        NSData *data = [NSPropertyListSerialization dataWithPropertyList:meta format:NSPropertyListBinaryFormat_v1_0 options:0 error:error];
-        if (!data) return NO;
-        if (![data writeToURL:metaURL options:NSDataWritingAtomic error:error]) return NO;
-    }
-    entry.tweakFolder = normalized;
-    LCATLog(@"Updated tweakFolder=%@ for %@ (liveSync=%d)", normalized ?: @"None", entry.folderName, syncedLive);
-    return YES;
-}
-
-+ (BOOL)setEntry:(LCATAppEntry *)entry jitNeeded:(BOOL)jitNeeded error:(NSError **)error {
-    if (!entry.bundleURL) return NO;
-    if (entry.is32Bit && !jitNeeded) {
-        if (error) {
-            *error = [NSError errorWithDomain:@"LCATHostBridge"
-                                         code:1001
-                                     userInfo:@{NSLocalizedDescriptionKey: @"32 位应用必须启用 JIT，无法关闭。"}];
-        }
-        return NO;
-    }
-    BOOL syncedLive = NO;
-    SEL sel = NSSelectorFromString(@"setIsJITNeeded:");
-    for (id infoObj in [self liveAppInfosMatchingEntry:entry]) {
-        if ([infoObj respondsToSelector:sel]) {
-            @try {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(infoObj, sel, jitNeeded);
-                syncedLive = YES;
-            } @catch (__unused NSException *ex) {}
-        }
-    }
-    NSURL *metaURL = [entry.bundleURL URLByAppendingPathComponent:@"LCAppInfo.plist"];
-    NSMutableDictionary *meta = [[NSDictionary dictionaryWithContentsOfURL:metaURL] mutableCopy] ?: [NSMutableDictionary dictionary];
-    if (!syncedLive || [meta[@"isJITNeeded"] boolValue] != jitNeeded) {
-        meta[@"isJITNeeded"] = @(jitNeeded);
-        NSData *data = [NSPropertyListSerialization dataWithPropertyList:meta format:NSPropertyListBinaryFormat_v1_0 options:0 error:error];
-        if (!data) return NO;
-        if (![data writeToURL:metaURL options:NSDataWritingAtomic error:error]) return NO;
-    }
-    entry.isJITNeeded = jitNeeded || entry.is32Bit;
-    LCATLog(@"Updated JIT=%d for %@ (liveSync=%d)", jitNeeded, entry.folderName, syncedLive);
-    return YES;
-}
-
-+ (BOOL)setEntry:(LCATAppEntry *)entry jitLaunchScriptJs:(nullable NSString *)scriptJs error:(NSError **)error {
-    if (!entry.bundleURL) return NO;
-    NSString *normalized = scriptJs.length > 0 ? scriptJs : nil;
-    BOOL syncedLive = NO;
-    SEL sel = NSSelectorFromString(@"setJitLaunchScriptJs:");
-    for (id infoObj in [self liveAppInfosMatchingEntry:entry]) {
-        if ([infoObj respondsToSelector:sel]) {
-            @try {
-                ((void (*)(id, SEL, id))objc_msgSend)(infoObj, sel, normalized);
-                syncedLive = YES;
-            } @catch (__unused NSException *ex) {}
-        }
-    }
-    NSURL *metaURL = [entry.bundleURL URLByAppendingPathComponent:@"LCAppInfo.plist"];
-    NSMutableDictionary *meta = [[NSDictionary dictionaryWithContentsOfURL:metaURL] mutableCopy] ?: [NSMutableDictionary dictionary];
-    NSString *diskVal = LCATSafeString(meta[@"jitLaunchScriptJs"]);
-    BOOL matchesDisk = (normalized == nil && diskVal.length == 0) || (normalized != nil && [diskVal isEqualToString:normalized]);
-    if (!syncedLive || !matchesDisk) {
-        if (normalized.length > 0) {
-            meta[@"jitLaunchScriptJs"] = normalized;
-        } else {
-            [meta removeObjectForKey:@"jitLaunchScriptJs"];
-        }
-        NSData *data = [NSPropertyListSerialization dataWithPropertyList:meta format:NSPropertyListBinaryFormat_v1_0 options:0 error:error];
-        if (!data) return NO;
-        if (![data writeToURL:metaURL options:NSDataWritingAtomic error:error]) return NO;
-    }
-    entry.jitLaunchScriptJs = normalized;
-    LCATLog(@"Updated jitLaunchScriptJs=%@ for %@ (liveSync=%d)", [self displayLabelForJITScript:normalized], entry.folderName, syncedLive);
-    return YES;
-}
-
-+ (NSArray<NSString *> *)availableTweakFolders {
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSMutableOrderedSet<NSString *> *folders = [NSMutableOrderedSet orderedSet];
-    NSMutableArray<NSURL *> *tweakRoots = [NSMutableArray array];
-    NSURL *docs = [fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
-    if (docs) [tweakRoots addObject:[docs URLByAppendingPathComponent:@"Tweaks"]];
-    NSURL *groupURL = LCATSendId(NSClassFromString(@"LCSharedUtils"), @"appGroupPath");
-    if (![groupURL isKindOfClass:NSURL.class]) {
-        NSString *groupStr = LCATSafeString(LCATSendId(NSUserDefaults.class, @"lcAppGroupPath"));
-        if (groupStr.length > 0) groupURL = [NSURL fileURLWithPath:groupStr];
-    }
-    if (groupURL) [tweakRoots addObject:[groupURL URLByAppendingPathComponent:@"LiveContainer/Tweaks"]];
-
-    for (NSURL *root in tweakRoots) {
-        NSArray<NSURL *> *items = [fm contentsOfDirectoryAtURL:root
-                                    includingPropertiesForKeys:@[NSURLIsDirectoryKey]
-                                                       options:NSDirectoryEnumerationSkipsHiddenFiles
-                                                         error:nil];
-        for (NSURL *u in items) {
-            NSNumber *isDir = nil;
-            [u getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
-            if (isDir.boolValue && u.lastPathComponent.length > 0) {
-                [folders addObject:u.lastPathComponent];
-            }
-        }
-    }
-    return [folders.array sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
-}
-
-+ (id _Nullable)standaloneAppInfoForEntry:(LCATAppEntry *)entry {
-    if (!entry.bundleURL.path.length) return nil;
-    Class cls = NSClassFromString(@"LCAppInfo");
-    if (!cls) return nil;
-    id infoObj = [cls alloc];
-    SEL initSel = NSSelectorFromString(@"initWithBundlePath:");
-    if (![infoObj respondsToSelector:initSel]) return nil;
-    infoObj = ((id (*)(id, SEL, id))objc_msgSend)(infoObj, initSel, entry.bundleURL.path);
-    if (!infoObj) return nil;
-    SEL sharedSel = NSSelectorFromString(@"setIsShared:");
-    if ([infoObj respondsToSelector:sharedSel]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(infoObj, sharedSel, entry.isShared);
-    }
-    return infoObj;
-}
-
-+ (void)promptStandaloneIconStyleFromPresenter:(UIViewController *)presenter
-                                    completion:(void (^)(NSInteger style))completion {
-    if (@available(iOS 18.0, *)) {
-        NSString *title = [self localizedHostStringForKey:@"lc.appList.generatedIconStyleSelector.title" fallback:@"选择图标样式"];
-        NSString *lightTitle = [self localizedHostStringForKey:@"lc.appList.generatedIconStyleSelector.light" fallback:@"浅色"];
-        NSString *darkTitle = [self localizedHostStringForKey:@"lc.appList.generatedIconStyleSelector.dark" fallback:@"深色"];
-        NSString *origTitle = [self localizedHostStringForKey:@"lc.appList.generatedIconStyleSelector.original" fallback:@"原始"];
-        NSString *cancelTitle = [self localizedHostStringForKey:@"lc.common.cancel" fallback:@"取消"];
-        UIAlertController *al = [UIAlertController alertControllerWithTitle:title message:nil preferredStyle:UIAlertControllerStyleAlert];
-        [al addAction:[UIAlertAction actionWithTitle:lightTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { completion(0); }]];
-        [al addAction:[UIAlertAction actionWithTitle:darkTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { completion(1); }]];
-        [al addAction:[UIAlertAction actionWithTitle:origTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { completion(-1); }]];
-        [al addAction:[UIAlertAction actionWithTitle:cancelTitle style:UIAlertActionStyleCancel handler:nil]];
-        [presenter presentViewController:al animated:YES completion:nil];
-    } else {
-        completion(0);
-    }
-}
-
-+ (void)openNativeAppSettingsForEntry:(LCATAppEntry *)entry
-                   fromViewController:(UIViewController *)presenter
-                      fallbackHandler:(nullable void (^)(void))fallbackHandler {
-    Class cls = [self builtInThemeHostBridgeClass];
-    SEL sel = NSSelectorFromString(@"openAppSettingsForBundlePath:folderName:isShared:");
-    if (cls && [cls respondsToSelector:sel]) {
-        BOOL ok = ((BOOL (*)(id, SEL, id, id, BOOL))objc_msgSend)(cls, sel, entry.bundleURL.path ?: @"", entry.folderName ?: @"", entry.isShared);
-        if (ok) return;
-    }
-    if (fallbackHandler) fallbackHandler();
-}
-
-+ (void)saveAppIconForEntry:(LCATAppEntry *)entry
-         fromViewController:(UIViewController *)presenter
-            completionError:(nullable void (^)(NSString * _Nullable errorMessage))completionError {
-    if (!entry) return;
-    Class cls = [self builtInThemeHostBridgeClass];
-    SEL sel = NSSelectorFromString(@"saveAppIconForBundlePath:folderName:isShared:presenter:");
-    if (cls && [cls respondsToSelector:sel]) {
-        ((void (*)(id, SEL, id, id, BOOL, id))objc_msgSend)(cls, sel, entry.bundleURL.path ?: @"", entry.folderName ?: @"", entry.isShared, presenter);
-        return;
-    }
-
-    [self promptStandaloneIconStyleFromPresenter:presenter completion:^(NSInteger style) {
-        id infoObj = [self standaloneAppInfoForEntry:entry];
-        SEL genSel = NSSelectorFromString(@"generateLiveContainerWrappedIconWithStyle:");
-        if (!infoObj || ![infoObj respondsToSelector:genSel]) {
-            if (completionError) completionError(@"无法读取应用信息，请切回原版列表尝试。");
-            return;
-        }
-        UIImage *img = ((id (*)(id, SEL, NSInteger))objc_msgSend)(infoObj, genSel, style);
-        NSData *pngData = img ? UIImagePNGRepresentation(img) : nil;
-        if (!pngData.length) {
-            if (completionError) completionError(@"生成应用图标失败。");
-            return;
-        }
-        NSURL *tmpDir = [NSFileManager.defaultManager.temporaryDirectory URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
-        NSError *err = nil;
-        if (![NSFileManager.defaultManager createDirectoryAtURL:tmpDir withIntermediateDirectories:YES attributes:nil error:&err]) {
-            if (completionError) completionError(err.localizedDescription);
-            return;
-        }
-        NSString *safeName = [(entry.originalName.length ? entry.originalName : @"App") stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
-        NSURL *fileURL = [tmpDir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@ Icon.png", safeName]];
-        if (![pngData writeToURL:fileURL options:NSDataWritingAtomic error:&err]) {
-            [NSFileManager.defaultManager removeItemAtURL:tmpDir error:nil];
-            if (completionError) completionError(err.localizedDescription);
-            return;
-        }
-        if (!presenter.viewIfLoaded.window || presenter.presentedViewController) {
-            [NSFileManager.defaultManager removeItemAtURL:tmpDir error:nil];
-            return;
-        }
-        LCATStandaloneExportDelegate *del = [LCATStandaloneExportDelegate new];
-        del.tempDirectoryURL = tmpDir;
-        UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[fileURL] asCopy:YES];
-        picker.delegate = del;
-        picker.presentationController.delegate = del;
-        objc_setAssociatedObject(picker, kLCATExportDelegateAssocKey, del, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [presenter presentViewController:picker animated:YES completion:nil];
-    }];
-}
-
-+ (void)createAppClipForEntry:(LCATAppEntry *)entry
-                containerUUID:(nullable NSString *)containerUUID
-           fromViewController:(UIViewController *)presenter
-              completionError:(nullable void (^)(NSString * _Nullable errorMessage))completionError {
-    if (!entry) return;
-    NSString *resolvedContainer = containerUUID.length > 0 ? containerUUID : [self activeContainerFolderForEntry:entry];
-    Class cls = [self builtInThemeHostBridgeClass];
-    SEL sel = NSSelectorFromString(@"createAppClipForBundlePath:folderName:isShared:containerFolder:");
-    if (cls && [cls respondsToSelector:sel]) {
-        ((void (*)(id, SEL, id, id, BOOL, id))objc_msgSend)(cls, sel, entry.bundleURL.path ?: @"", entry.folderName ?: @"", entry.isShared, resolvedContainer);
-        return;
-    }
-
-    [self promptStandaloneIconStyleFromPresenter:presenter completion:^(NSInteger style) {
-        id infoObj = [self standaloneAppInfoForEntry:entry];
-        SEL clipSel = NSSelectorFromString(@"generateWebClipConfigWithContainerId:iconStyle:");
-        if (!infoObj || ![infoObj respondsToSelector:clipSel]) {
-            if (completionError) completionError(@"无法生成应用剪辑描述文件，请切回原版列表尝试。");
-            return;
-        }
-        NSDictionary *profile = ((id (*)(id, SEL, id, NSInteger))objc_msgSend)(infoObj, clipSel, resolvedContainer, style);
-        if (![profile isKindOfClass:NSDictionary.class]) {
-            if (completionError) completionError(@"生成应用剪辑配置失败。");
-            return;
-        }
-        NSError *err = nil;
-        NSData *plistData = [NSPropertyListSerialization dataWithPropertyList:profile format:NSPropertyListXMLFormat_v1_0 options:0 error:&err];
-        if (!plistData.length) {
-            if (completionError) completionError(err.localizedDescription ?: @"编码配置失败。");
-            return;
-        }
-        NSString *b64 = [plistData base64EncodedStringWithOptions:0];
-        NSURL *dataURL = [NSURL URLWithString:[@"data:application/x-apple-aspen-config;base64," stringByAppendingString:b64]];
-        if (!dataURL) {
-            if (completionError) completionError(@"构造描述文件链接失败。");
-            return;
-        }
-        SFSafariViewController *safari = [[SFSafariViewController alloc] initWithURL:dataURL];
-        [presenter presentViewController:safari animated:YES completion:nil];
-    }];
-}
-
-+ (void)uninstallEntryInteractive:(LCATAppEntry *)entry
-               fromViewController:(UIViewController *)presenter
-                       completion:(nullable void (^)(BOOL removed, NSString * _Nullable errorMessage))completion {
-    if (!entry || entry.isShared) {
-        if (completion) completion(NO, @"共享应用请在主容器或原版列表中管理。");
-        return;
-    }
-    Class cls = [self builtInThemeHostBridgeClass];
-    SEL sel = NSSelectorFromString(@"uninstallAppForBundlePath:folderName:isShared:presenter:completion:");
-    if (cls && [cls respondsToSelector:sel]) {
-        void (^wrapped)(BOOL, NSString * _Nullable) = ^(BOOL removed, NSString * _Nullable err) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (completion) completion(removed, err);
-            });
-        };
-        ((void (*)(id, SEL, id, id, BOOL, id, id))objc_msgSend)(
-            cls,
-            sel,
-            entry.bundleURL.path ?: @"",
-            entry.folderName ?: @"",
-            entry.isShared,
-            presenter,
-            [wrapped copy]
-        );
-        return;
-    }
-
-    NSString *displayName = entry.originalName.length ? entry.originalName : entry.folderName;
-    NSString *title = [self localizedHostStringForKey:@"lc.appBanner.confirmUninstallTitle" fallback:@"确认卸载"];
-    NSString *msgFmt = [self localizedHostStringForKey:@"lc.appBanner.confirmUninstallMsg %@" fallback:@"确定要卸载「%@」吗？"];
-    NSString *msg = [msgFmt containsString:@"%@"] ? [NSString stringWithFormat:msgFmt, displayName] : msgFmt;
-    NSString *confirmTitle = [self localizedHostStringForKey:@"lc.appBanner.uninstall" fallback:@"卸载"];
-    NSString *cancelTitle = [self localizedHostStringForKey:@"lc.common.cancel" fallback:@"取消"];
-
-    UIAlertController *al = [UIAlertController alertControllerWithTitle:title message:msg preferredStyle:UIAlertControllerStyleAlert];
-    [al addAction:[UIAlertAction actionWithTitle:confirmTitle style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        if (entry.containers.count > 0) {
-            NSString *delTitle = [self localizedHostStringForKey:@"lc.appBanner.deleteDataTitle" fallback:@"删除数据"];
-            NSString *delMsgFmt = [self localizedHostStringForKey:@"lc.appBanner.deleteDataMsg %@" fallback:@"是否同时删除「%@」的数据文件夹？"];
-            NSString *delMsg = [delMsgFmt containsString:@"%@"] ? [NSString stringWithFormat:delMsgFmt, displayName] : delMsgFmt;
-            NSString *delConfirm = [self localizedHostStringForKey:@"lc.common.delete" fallback:@"删除"];
-            NSString *noTitle = [self localizedHostStringForKey:@"lc.common.no" fallback:@"否"];
-            UIAlertController *dataAl = [UIAlertController alertControllerWithTitle:delTitle message:delMsg preferredStyle:UIAlertControllerStyleAlert];
-            [dataAl addAction:[UIAlertAction actionWithTitle:delConfirm style:UIAlertActionStyleDestructive handler:^(UIAlertAction *b) {
-                NSError *err = nil;
-                BOOL ok = [self uninstallEntry:entry deleteContainers:YES error:&err];
-                if (completion) completion(ok, err.localizedDescription);
-            }]];
-            [dataAl addAction:[UIAlertAction actionWithTitle:noTitle style:UIAlertActionStyleCancel handler:^(UIAlertAction *b) {
-                NSError *err = nil;
-                BOOL ok = [self uninstallEntry:entry deleteContainers:NO error:&err];
-                if (completion) completion(ok, err.localizedDescription);
-            }]];
-            [presenter presentViewController:dataAl animated:YES completion:nil];
-        } else {
-            NSError *err = nil;
-            BOOL ok = [self uninstallEntry:entry deleteContainers:NO error:&err];
-            if (completion) completion(ok, err.localizedDescription);
-        }
-    }]];
-    [al addAction:[UIAlertAction actionWithTitle:cancelTitle style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
-        if (completion) completion(NO, nil);
-    }]];
-    [presenter presentViewController:al animated:YES completion:nil];
-}
-
-+ (BOOL)uninstallEntry:(LCATAppEntry *)entry deleteContainers:(BOOL)deleteContainers error:(NSError **)error {
-    if (!entry.bundleURL || entry.isShared) return NO;
-    NSFileManager *fm = NSFileManager.defaultManager;
-    if (![fm removeItemAtURL:entry.bundleURL error:error]) return NO;
-    if (deleteContainers && entry.containers.count > 0) {
-        NSURL *docs = [fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
-        NSURL *dataRoot = [docs URLByAppendingPathComponent:@"Data/Application"];
-        for (NSDictionary *c in entry.containers) {
-            NSString *folder = [c isKindOfClass:NSDictionary.class] ? LCATSafeString(c[@"folderName"]) : nil;
-            if (folder.length > 0 && LCATIsSafeRelativePath(folder)) {
-                [fm removeItemAtURL:[dataRoot URLByAppendingPathComponent:folder] error:nil];
-            }
-        }
-    }
-    return YES;
-}
-
-+ (void)syncCustomSortOrderToLiveContainerIfEnabled:(NSArray<LCATAppEntry *> *)orderedEntries {
-    NSUserDefaults *group = [self appGroupDefaults];
-    if (!group) return;
-    if (![[group stringForKey:@"LCAppSortType"] isEqualToString:@"custom"]) return;
-    NSMutableArray<NSString *> *nativeOrder = [NSMutableArray arrayWithCapacity:orderedEntries.count];
-    for (LCATAppEntry *e in orderedEntries) {
-        if (e.bundleId.length > 0 && e.folderName.length > 0) {
-            [nativeOrder addObject:[NSString stringWithFormat:@"%@:%@", e.bundleId, e.folderName]];
-        }
-    }
-    [group setObject:nativeOrder forKey:@"LCCustomSortOrder"];
-}
-
-+ (nullable NSURL *)dataFolderURLForEntry:(LCATAppEntry *)entry containerUUID:(nullable NSString *)containerUUID {
-    if (!entry) return nil;
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *folder = containerUUID.length > 0 ? [self resolvedContainerFolderForEntry:entry explicitUUID:containerUUID] : [self activeContainerFolderForEntry:entry];
-    if (entry.isShared) {
-        NSURL *groupURL = LCATSendId(NSClassFromString(@"LCSharedUtils"), @"appGroupPath");
-        if (![groupURL isKindOfClass:NSURL.class]) {
-            NSString *groupStr = LCATSafeString(LCATSendId(NSUserDefaults.class, @"lcAppGroupPath"));
-            if (groupStr.length > 0) groupURL = [NSURL fileURLWithPath:groupStr];
-        }
-        if (!groupURL) {
-            groupURL = [fm containerURLForSecurityApplicationGroupIdentifier:@"group.com.SideStore.SideStore"];
-        }
-        if (!groupURL) return nil;
-        NSURL *dataRoot = [groupURL URLByAppendingPathComponent:@"LiveContainer/Data/Application"];
-        return folder.length ? [dataRoot URLByAppendingPathComponent:folder] : dataRoot;
-    } else {
-        NSURL *docs = [fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
-        if (!docs) return nil;
-        NSURL *dataRoot = [docs URLByAppendingPathComponent:@"Data/Application"];
-        return folder.length ? [dataRoot URLByAppendingPathComponent:folder] : dataRoot;
-    }
-}
-
-+ (void)openDataFolderForEntry:(LCATAppEntry *)entry
-                 containerUUID:(nullable NSString *)containerUUID
-                    completion:(nullable void (^)(BOOL opened, NSString * _Nullable message, NSString * _Nullable folderPath))completion {
-    if (!entry) {
-        if (completion) completion(NO, @"无效的应用条目", nil);
-        return;
-    }
-    NSURL *folderURL = [self dataFolderURLForEntry:entry containerUUID:containerUUID];
-    NSString *folderPath = folderURL.path;
-    if (folderPath.length == 0) {
-        if (completion) completion(NO, @"未找到该应用的数据容器目录，请先启动一次应用生成数据容器。", nil);
-        return;
-    }
-    if (entry.isShared) {
-        // Matches upstream LiveContainer behavior: Files app's shareddocuments:// only opens private Documents/.
-        if (completion) completion(NO, @"该应用为共享应用，其数据位于 App Group 容器内，iOS「文件」无法直接通过快捷链接跳转。您可以复制路径或在原版列表将其转为私有应用。", folderPath);
-        return;
-    }
-    if (![NSFileManager.defaultManager fileExistsAtPath:folderPath]) {
-        [NSFileManager.defaultManager createDirectoryAtPath:folderPath withIntermediateDirectories:YES attributes:nil error:nil];
-    }
-    NSString *encodedPath = [folderPath stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet] ?: folderPath;
-    NSURL *filesURL = [NSURL URLWithString:[@"shareddocuments://" stringByAppendingString:encodedPath]];
-    if (!filesURL) {
-        if (completion) completion(NO, @"无法构造「文件」App 跳转链接。", folderPath);
-        return;
-    }
-    LCATLog(@"Opening app data folder in Files app");
-    [UIApplication.sharedApplication openURL:filesURL options:@{} completionHandler:^(BOOL success) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (completion) {
-                completion(success, success ? nil : @"未能拉起系统「文件」App，请确认已安装系统「文件」应用。", folderPath);
-            }
-        });
-    }];
-}
-
-+ (void)openAppBundleFolderForEntry:(LCATAppEntry *)entry
-                         completion:(nullable void (^)(BOOL opened, NSString * _Nullable message, NSString * _Nullable folderPath))completion {
-    if (!entry || !entry.bundleURL.path.length) {
-        if (completion) completion(NO, @"未找到应用包目录", nil);
-        return;
-    }
-    NSString *path = entry.bundleURL.path;
-    if (entry.isShared) {
-        if (completion) completion(NO, @"该应用为共享应用，应用包位于 App Group 沙盒中，iOS「文件」不支持直接跳转。您可复制目录路径查看。", path);
-        return;
-    }
-    NSString *encoded = [path stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet] ?: path;
-    NSURL *filesURL = [NSURL URLWithString:[@"shareddocuments://" stringByAppendingString:encoded]];
-    if (!filesURL) {
-        if (completion) completion(NO, @"无法构造跳转链接", path);
-        return;
-    }
-    [UIApplication.sharedApplication openURL:filesURL options:@{} completionHandler:^(BOOL success) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (completion) completion(success, success ? nil : @"未能打开系统「文件」App。", path);
-        });
-    }];
-}
-
-+ (nullable NSString *)launchURLStringForEntry:(LCATAppEntry *)entry
-                                 containerUUID:(nullable NSString *)containerUUID
-                                      forceJIT:(nullable NSNumber *)forceJIT {
-    if (!entry || entry.folderName.length == 0) return nil;
-    NSString *scheme = [self appUrlScheme];
-    if (scheme.length == 0) return nil;
-    NSURLComponents *comp = [NSURLComponents new];
-    comp.scheme = scheme;
-    comp.host = @"livecontainer-launch";
-    NSMutableArray<NSURLQueryItem *> *items = [NSMutableArray arrayWithObject:[NSURLQueryItem queryItemWithName:@"bundle-name" value:entry.folderName]];
-    NSString *uuid = containerUUID.length ? containerUUID : [self activeContainerFolderForEntry:entry];
-    if (uuid.length > 0) [items addObject:[NSURLQueryItem queryItemWithName:@"container-folder-name" value:uuid]];
-    if (forceJIT != nil) [items addObject:[NSURLQueryItem queryItemWithName:@"jit" value:forceJIT.boolValue ? @"true" : @"false"]];
-    comp.queryItems = items;
-    return comp.URL.absoluteString;
-}
-
-+ (nullable NSDate *)provisioningExpirationDate {
-    static NSDate *cachedDate = nil;
-    static BOOL didRead = NO;
-    if (didRead) return cachedDate;
-    didRead = YES;
-
-    NSString *profilePath = [NSBundle.mainBundle pathForResource:@"embedded" ofType:@"mobileprovision"];
-    if (profilePath.length == 0) return nil;
-    NSData *raw = [NSData dataWithContentsOfFile:profilePath];
-    if (raw.length < 32) return nil;
-
-    NSData *startTag = [@"<plist" dataUsingEncoding:NSASCIIStringEncoding];
-    NSData *endTag = [@"</plist>" dataUsingEncoding:NSASCIIStringEncoding];
-    NSRange startRange = [raw rangeOfData:startTag options:0 range:NSMakeRange(0, raw.length)];
-    if (startRange.location == NSNotFound) return nil;
-    NSRange endRange = [raw rangeOfData:endTag options:0 range:NSMakeRange(startRange.location, raw.length - startRange.location)];
-    if (endRange.location == NSNotFound) return nil;
-
-    NSData *plistData = [raw subdataWithRange:NSMakeRange(startRange.location, NSMaxRange(endRange) - startRange.location)];
-    NSDictionary *dict = [NSPropertyListSerialization propertyListWithData:plistData options:0 format:NULL error:nil];
-    if ([dict isKindOfClass:NSDictionary.class] && [dict[@"ExpirationDate"] isKindOfClass:NSDate.class]) {
-        cachedDate = dict[@"ExpirationDate"];
-    }
-    return cachedDate;
-}
-
-+ (NSString *)compactStatusSummaryString {
-    NSMutableArray<NSString *> *parts = [NSMutableArray array];
-
-    // Free storage
-    NSURL *home = [NSURL fileURLWithPath:NSHomeDirectory()];
-    NSNumber *avail = nil;
-    if ([home getResourceValue:&avail forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:nil] && avail) {
-        double gb = avail.doubleValue / (1000.0 * 1000.0 * 1000.0);
-        [parts addObject:[NSString stringWithFormat:@"余 %.1fGB", gb]];
-    }
-
-    // Provisioning / signing certificate expiry countdown
-    NSDate *exp = [self provisioningExpirationDate];
-    if (exp) {
-        NSTimeInterval left = [exp timeIntervalSinceNow];
-        if (left <= 0) {
-            [parts addObject:@"签名已过期"];
-        } else if (left < 86400.0) {
-            NSInteger hrs = MAX(1, (NSInteger)floor(left / 3600.0));
-            [parts addObject:[NSString stringWithFormat:@"证书剩 %ldh", (long)hrs]];
-        } else {
-            NSInteger days = (NSInteger)ceil(left / 86400.0);
-            [parts addObject:[NSString stringWithFormat:@"证书剩 %ld天", (long)days]];
-        }
-    }
-
-    if (parts.count == 0) {
-        return [NSString stringWithFormat:@"LC %@", [self detectedLiveContainerVersion]];
-    }
-    return [parts componentsJoinedByString:@" · "];
-}
-
-static BOOL LCATViewHasMultitaskGuest(UIView *view, NSUInteger depth) {
-    if (!view || view.hidden || view.alpha < 0.01 || depth > 8) return NO;
-    NSString *clsName = NSStringFromClass(view.class);
-    if ([clsName containsString:@"VirtualWindowsHost"] ||
-        [clsName containsString:@"DecoratedAppScene"] ||
-        [clsName containsString:@"AppSceneView"]) {
-        if (view.subviews.count > 0 && !CGRectIsEmpty(view.bounds)) {
-            return YES;
-        }
-    }
-    for (UIView *sub in view.subviews) {
-        if (LCATViewHasMultitaskGuest(sub, depth + 1)) return YES;
-    }
-    return NO;
-}
-
-+ (BOOL)isMultitaskGuestVisibleInWindow:(nullable UIWindow *)window {
-    if (!window) return NO;
-    return LCATViewHasMultitaskGuest(window.rootViewController.view, 0);
-}
-
-+ (void)checkForLatestReleaseWithCompletion:(void (^)(NSString * _Nullable, NSString * _Nullable, NSString * _Nullable, NSError * _Nullable))completion {
-    if (!completion) return;
-    NSString *urlStr = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", LCATGitHubRepo];
     NSURL *url = [NSURL URLWithString:urlStr];
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:10.0];
-    [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
-    [req setValue:@"LCAnimeTheme" forHTTPHeaderField:@"User-Agent"];
-    [[NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (err || !data) {
-                completion(nil, nil, nil, err);
-                return;
-            }
-            NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
-            if (http.statusCode != 200) {
-                NSError *httpErr = [NSError errorWithDomain:@"LCATUpdate" code:http.statusCode userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"GitHub API 返回状态 %ld", (long)http.statusCode]}];
-                completion(nil, nil, nil, httpErr);
-                return;
-            }
-            NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            if (![json isKindOfClass:NSDictionary.class]) {
-                completion(nil, nil, nil, nil);
-                return;
-            }
-            NSString *tag = LCATSafeString(json[@"tag_name"]);
-            NSString *htmlURL = LCATSafeString(json[@"html_url"]);
-            NSString *body = LCATSafeString(json[@"body"]);
-            completion(tag, htmlURL, body, nil);
-        });
-    }] resume];
+    if (url) {
+        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+    }
+}
+
+- (void)triggerHostJITAction {
+    NSURL *jitURL = [NSURL URLWithString:@"livecontainer://enable-jit"];
+    if (jitURL && [[UIApplication sharedApplication] canOpenURL:jitURL]) {
+        [[UIApplication sharedApplication] openURL:jitURL options:@{} completionHandler:nil];
+    }
 }
 
 @end

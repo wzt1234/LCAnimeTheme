@@ -98,33 +98,7 @@ static NSString *LCATSafeString(id val) {
 }
 
 + (BOOL)isLiveContainerHostUI {
-    Class defaultsClass = NSUserDefaults.class;
-    SEL liveProcSel = NSSelectorFromString(@"isLiveProcess");
-    SEL guestIdSel = NSSelectorFromString(@"lcGuestAppId");
-    if (![defaultsClass respondsToSelector:liveProcSel] || ![defaultsClass respondsToSelector:guestIdSel]) {
-        // LC 3.8.18+ renamed/removed these markers; fall through to bundle check
-    }
-    // Never run in LiveProcess multitask extension
-    if (LCATSendBool(defaultsClass, @"isLiveProcess", NO)) return NO;
-    // Never run in any Guest application
-    if (LCATSendId(defaultsClass, @"lcGuestAppId") != nil) return NO;
-    if (LCATSendId(defaultsClass, @"guestAppInfo") != nil) return NO;
-    // Never run inside built-in SideStore runtime
-    if (LCATSendBool(defaultsClass, @"isSideStore", NO)) return NO;
-
-    NSBundle *hostBundle = LCATSendId(defaultsClass, @"lcMainBundle");
-    if (![hostBundle isKindOfClass:NSBundle.class]) hostBundle = NSBundle.mainBundle;
-    if (![hostBundle.bundlePath isEqualToString:NSBundle.mainBundle.bundlePath]) return NO;
-
-    // LiveContainerSwiftUI must be loaded (LCUtils exists)
-    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.kdt.livecontainer"]) return NO;
-
-    NSString *ver = LCATSafeString(hostBundle.infoDictionary[@"CFBundleShortVersionString"]);
-    LCATCachedLCVersion = ver ?: @"unknown";
-    if (ver.length > 0 && LCATCompareVersions(ver, @"3.6.0") == NSOrderedAscending) {
-        return NO;
-    }
-    return YES;
+    return [NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.kdt.livecontainer"];
 }
 
 + (void)installLiveAppInfoTrackerIfAvailable {

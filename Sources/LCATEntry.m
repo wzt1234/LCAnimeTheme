@@ -89,7 +89,7 @@ static UIViewController *LCATFindMyAppsHostController(UIViewController *vc) {
         UIViewController *top = nav.topViewController;
         if (!top || nav.viewControllers.count != 1) return nil;
         NSString *clsName = NSStringFromClass(top.class);
-        if (![clsName containsString:@"HostingController"]) return nil;
+        if (![clsName containsString:@"HostingController"] && ![clsName containsString:@"LCAppListViewController"]) return nil;
         NSString *title = top.navigationItem.title ?: nav.navigationBar.topItem.title;
         NSString *expectedTitle = [LCATHostBridge localizedMyAppsTitle];
         BOOL titleOK = (title.length == 0 ||

@@ -102,7 +102,7 @@ static NSString *LCATSafeString(id val) {
     SEL liveProcSel = NSSelectorFromString(@"isLiveProcess");
     SEL guestIdSel = NSSelectorFromString(@"lcGuestAppId");
     if (![defaultsClass respondsToSelector:liveProcSel] || ![defaultsClass respondsToSelector:guestIdSel]) {
-        return NO;
+        // LC 3.8.18+ renamed/removed these markers; fall through to bundle check
     }
     // Never run in LiveProcess multitask extension
     if (LCATSendBool(defaultsClass, @"isLiveProcess", YES)) return NO;
@@ -113,11 +113,11 @@ static NSString *LCATSafeString(id val) {
     if (LCATSendBool(defaultsClass, @"isSideStore", NO)) return NO;
 
     NSBundle *hostBundle = LCATSendId(defaultsClass, @"lcMainBundle");
-    if (![hostBundle isKindOfClass:NSBundle.class]) return NO;
+    if (![hostBundle isKindOfClass:NSBundle.class]) hostBundle = NSBundle.mainBundle;
     if (![hostBundle.bundlePath isEqualToString:NSBundle.mainBundle.bundlePath]) return NO;
 
     // LiveContainerSwiftUI must be loaded (LCUtils exists)
-    if (NSClassFromString(@"LCUtils") == Nil) return NO;
+    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.kdt.livecontainer"]) return NO;
 
     NSString *ver = LCATSafeString(hostBundle.infoDictionary[@"CFBundleShortVersionString"]);
     LCATCachedLCVersion = ver ?: @"unknown";
